@@ -49,3 +49,5 @@ MailX can let other AI tools on this computer read and handle your mail. This is
 The instance stores each user's mail, drafts, attachments and settings on its own disk. It encrypts mailbox credentials in the user's vault. The administrator controls the host, backups and master key. Browser sign-in can use a local password and TOTP or an identity provider configured by the administrator. Mailbox device authorization connects to the mailbox provider.
 
 The server makes mailbox, image, translation and AI connections for the browser workspace. Optional remote MCP clients can access the user's mail capabilities after the administrator and user enable access. The instance's private-network exceptions and proxy settings govern outgoing connections. See [Self-hosting](/en/docs/self-hosting/) for setup and backup details.
+
+Optional usage reporting sends OIDC subjects, reporter and service identifiers, and aggregate session counts, durations and last-activity times to the administrator’s configured endpoint. Reports contain metadata only. Local-only accounts are excluded.

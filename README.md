@@ -152,7 +152,7 @@ Build the server from this repository to use MailX in a browser. MailX Server su
 - **AI details:** After consent, your prompt along with the text, subject, sender, recipients, date, and attachment names of involved mail or drafts are sent to the provider you configured (scoped to the mailboxes you allow). Opening AI settings also fetches a public model catalog from [models.dev](https://models.dev). Chats and summaries stay on this computer, and consent can be withdrawn in Settings.
 - **MCP details:** Enabling MCP grants connected local clients access to all accounts, draft management, local file attachments, attachment export, and direct sending without per-message confirmation (a client may forward mail content to its AI provider). Moving mail to Trash stays off by default, requires a separate confirmation dialog, never allows emptying Trash or permanent deletion, and clears automatically when the MCP server is turned off.
 
-In a self-hosted instance, mail and settings live on the instance disk. Mailbox credentials are encrypted per user. The instance administrator controls its authentication provider, outgoing connections and backups. See the [privacy guide](docs/guides/en/privacy.md) for the full breakdown.
+In a self-hosted instance, mail and settings live on the instance disk. Mailbox credentials are encrypted per user. The instance administrator controls its authentication provider, outgoing connections and backups. Optional usage reports share OIDC subjects and activity totals with the administrator’s configured endpoint. See the [privacy guide](docs/guides/en/privacy.md) for the full breakdown.
 
 ## Known Limitations
 

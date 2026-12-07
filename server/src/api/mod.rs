@@ -343,6 +343,7 @@ pub(crate) async fn require_authenticated_runtime(
         .get_or_open(&session.user.id)
         .await
         .map_err(tenant_err_response)?;
+    state.record_usage(&session.user.id);
     Ok((session, runtime))
 }
 
@@ -368,6 +369,7 @@ pub(crate) fn require_authenticated_session_only(
     )
     .map_err(|e| Box::new(auth_err_response(e)))?;
 
+    state.record_usage(&session.user.id);
     Ok(session)
 }
 
@@ -447,6 +449,9 @@ async fn auth_session(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         },
         None => None,
     };
+    if let Some(session) = &validated {
+        state.record_usage(&session.user.id);
+    }
     match build_session_dto(&state, validated.as_ref()) {
         Ok(dto) => api_ok(dto),
         Err(e) => auth_err_response(e),
@@ -640,6 +645,7 @@ async fn auth_oidc_callback(
     if let Ok(hv) = header::HeaderValue::from_str(&cookie_header) {
         resp.headers_mut().append(header::SET_COOKIE, hv);
     }
+    state.record_usage(&created.user.id);
     resp
 }
 

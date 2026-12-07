@@ -7,6 +7,7 @@ use crate::auth::oidc::OidcAuthProvider;
 use crate::config::ServerConfig;
 use crate::mcp_http::McpSessionRegistry;
 use crate::mcp_oauth_http::OAuthRateLimiter;
+use crate::telemetry::UsageTelemetry;
 use crate::tenant_manager::TenantManager;
 
 pub struct AppState {
@@ -14,6 +15,7 @@ pub struct AppState {
     pub auth: Arc<AuthStore>,
     pub oidc: Option<Arc<OidcAuthProvider>>,
     pub tenants: Arc<TenantManager>,
+    pub telemetry: Option<Arc<UsageTelemetry>>,
     pub mcp_sessions: McpSessionRegistry,
     pub dcr_rate_limiter: OAuthRateLimiter,
     pub oauth_token_rate_limiter: OAuthRateLimiter,
@@ -21,7 +23,24 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn record_usage(&self, user_id: &str) {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.record_activity(&self.auth, user_id);
+        }
+    }
+
     pub fn new(config: ServerConfig) -> Result<Arc<Self>, String> {
+        let telemetry =
+            config
+                .telemetry
+                .clone()
+                .and_then(|config| match UsageTelemetry::new(config) {
+                    Ok(reporter) => Some(Arc::new(reporter)),
+                    Err(err) => {
+                        eprintln!("[mailx-server] usage telemetry disabled: {err}");
+                        None
+                    }
+                });
         let config = Arc::new(config);
         let oidc = match &config.oidc {
             Some(oidc_cfg) => Some(Arc::new(OidcAuthProvider::new(oidc_cfg.clone())?)),
@@ -39,6 +58,7 @@ impl AppState {
             auth,
             oidc,
             tenants,
+            telemetry,
             mcp_sessions: McpSessionRegistry::default(),
             dcr_rate_limiter: OAuthRateLimiter::dcr_default(),
             oauth_token_rate_limiter: OAuthRateLimiter::token_endpoint(),

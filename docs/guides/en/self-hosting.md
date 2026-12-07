@@ -63,6 +63,14 @@ For dynamic registration, additionally set `MAILX_MCP_OAUTH_DCR_ENABLED=true` in
 
 For private mail, identity or AI endpoints, set `MAILX_ALLOWED_PRIVATE_HOSTS` to just the trusted hosts. Use the broad setting only on an instance whose users you trust to reach its private network. Enable custom proxies separately. Web Account & Security and MCP Settings show the instance's current choices.
 
+### Optional usage reporting
+
+Set `MAILX_TELEMETRY_URL` to the full companion usage endpoint, including `/api/v2/companion/usage-reports`, and provide the ingest token via `MAILX_TELEMETRY_TOKEN_FILE` or `MAILX_TELEMETRY_TOKEN`. When both tokens are configured, MailX uses the first line of the file. HTTPS is required, with loopback HTTP available for local tests. Without an endpoint and token, reporting stays off.
+
+`MAILX_TELEMETRY_SERVICE_ID` defaults to `mailx_web`. It must be 2–64 characters, start with a lowercase ASCII letter, and contain only lowercase ASCII letters, digits and underscores. `MAILX_TELEMETRY_REPORTER_ID` defaults to the hostname or `mailx-server`. Set distinct reporter IDs when running multiple instances of the same service.
+
+MailX groups authenticated Web and remote MCP activity by OIDC subject and reports every 15 minutes and during graceful shutdown. After more than 15 minutes without activity, the next request starts a new session. Failed reports generate a server warning and are discarded. Web and mail operations continue independently.
+
 ### Network compatibility
 
 A local TUN proxy such as Clash/Mihomo or sing-box resolves IMAP, SMTP and remote-image hosts into its own fake-IP ranges (`198.18.0.0/15`, `2001:2::/48`). MailX accepts those addresses only when the target is given as a hostname: TLS still verifies the certificate for that name, so the mapping cannot redirect the connection to an unverified peer. A target written as a literal fake-IP address is still rejected, and link-local and cloud metadata addresses stay blocked.

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::config::TELEMETRY_TOKEN_FILE;
 use crate::secret_store::read_trimmed_first_line;
 
 const ENV_PREFIX: &str = "MAILX_";
@@ -18,7 +19,9 @@ pub fn expand_file_vars(
 ) -> Result<HashMap<String, String>, String> {
     let mut overrides = Vec::new();
     for (key, value) in &vars {
-        if key.starts_with(ENV_PREFIX)
+        // Telemetry handles its optional secret so read failures cannot stop the server.
+        if key != TELEMETRY_TOKEN_FILE
+            && key.starts_with(ENV_PREFIX)
             && let Some(base_key) = key.strip_suffix(FILE_SUFFIX)
         {
             let trimmed_path = value.trim();

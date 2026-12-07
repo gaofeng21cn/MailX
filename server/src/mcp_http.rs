@@ -321,6 +321,7 @@ async fn authenticate_mcp(
             .get_or_open(&user_id)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+        state.record_usage(&user_id);
         return Ok((
             McpGrant {
                 token_id,
@@ -370,6 +371,7 @@ async fn authenticate_mcp(
             .get_or_open(&user_id)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
+        state.record_usage(&user_id);
         return Ok((
             McpGrant {
                 token_id,
@@ -452,6 +454,7 @@ async fn authenticate_mcp(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
 
+    state.record_usage(&user_id);
     Ok((
         McpGrant {
             token_id,

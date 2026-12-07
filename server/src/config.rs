@@ -2,13 +2,16 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::env_loader::collect_process_env;
+use crate::secret_store::read_trimmed_first_line;
+
+pub(crate) const TELEMETRY_TOKEN_FILE: &str = "MAILX_TELEMETRY_TOKEN_FILE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpNet {
@@ -165,6 +168,20 @@ impl OidcConfig {
     }
 }
 
+#[derive(Clone)]
+pub struct TelemetryConfig {
+    pub url: http::Uri,
+    pub token: Zeroizing<String>,
+    pub service_id: String,
+    pub reporter_id: String,
+}
+
+impl std::fmt::Debug for TelemetryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelemetryConfig").finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub bind_addr: SocketAddr,
@@ -187,6 +204,7 @@ pub struct ServerConfig {
     pub allowed_private_hosts: Vec<String>,
     pub allow_custom_proxies: bool,
     pub trusted_proxies: Vec<IpNet>,
+    pub telemetry: Option<TelemetryConfig>,
 }
 
 fn parse_key_32(raw: &str) -> Result<Zeroizing<[u8; 32]>, String> {
@@ -382,6 +400,11 @@ impl ServerConfig {
         let oidc = parse_oidc_section(&get_trimmed, &public_origin)?;
         let auth_mode = parse_auth_mode(&get_trimmed, oidc.is_some())?;
 
+        let telemetry = parse_telemetry(&get_trimmed).unwrap_or_else(|err| {
+            eprintln!("[mailx-server] usage telemetry disabled: {err}");
+            None
+        });
+
         Ok(Self {
             bind_addr,
             body_bind_addr,
@@ -403,6 +426,7 @@ impl ServerConfig {
             allowed_private_hosts,
             allow_custom_proxies,
             trusted_proxies,
+            telemetry,
         })
     }
 
@@ -413,6 +437,77 @@ impl ServerConfig {
     pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
         self.trusted_proxies.iter().any(|net| net.contains(ip))
     }
+}
+
+fn parse_telemetry(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<TelemetryConfig>, &'static str> {
+    let Some(raw_url) = get("MAILX_TELEMETRY_URL") else {
+        return Ok(None);
+    };
+    let token = match get(TELEMETRY_TOKEN_FILE) {
+        Some(path) => {
+            let token = read_trimmed_first_line(Path::new(&path))
+                .map_err(|_| "cannot read MAILX_TELEMETRY_TOKEN_FILE")?;
+            (!token.is_empty()).then_some(token)
+        }
+        None => get("MAILX_TELEMETRY_TOKEN"),
+    };
+    let Some(token) = token.map(Zeroizing::new) else {
+        return Ok(None);
+    };
+
+    let invalid_url =
+        "MAILX_TELEMETRY_URL must use HTTPS or loopback HTTP, without credentials or a fragment";
+    let parsed = Url::parse(&raw_url).map_err(|_| invalid_url)?;
+    if !(raw_url.starts_with("https://")
+        || (raw_url.starts_with("http://") && is_loopback_http(&raw_url)))
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || raw_url.contains('\\')
+        || raw_url.chars().any(char::is_whitespace)
+    {
+        return Err(invalid_url);
+    }
+    let url = parsed.as_str().parse().map_err(|_| invalid_url)?;
+    let service_id = get("MAILX_TELEMETRY_SERVICE_ID").unwrap_or_else(|| "mailx_web".to_owned());
+    if !(2..=64).contains(&service_id.len())
+        || !service_id.as_bytes()[0].is_ascii_lowercase()
+        || !service_id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    {
+        return Err("MAILX_TELEMETRY_SERVICE_ID must match ^[a-z][a-z0-9_]{1,63}$");
+    }
+    let reporter_id = get("MAILX_TELEMETRY_REPORTER_ID")
+        .or_else(system_hostname)
+        .unwrap_or_else(|| "mailx-server".to_owned());
+
+    Ok(Some(TelemetryConfig {
+        url,
+        token,
+        service_id,
+        reporter_id,
+    }))
+}
+
+fn system_hostname() -> Option<String> {
+    let hostname = std::env::var(if cfg!(windows) {
+        "COMPUTERNAME"
+    } else {
+        "HOSTNAME"
+    })
+    .ok()
+    .filter(|name| !name.trim().is_empty())
+    .or_else(|| {
+        let output = std::process::Command::new("hostname").output().ok()?;
+        output.status.success().then_some(())?;
+        String::from_utf8(output.stdout).ok()
+    })?;
+    let trimmed = hostname.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Canonicalize exact hostnames and IP literals the same way URLs do.
@@ -568,6 +663,95 @@ mod tests {
             ServerConfig::from_lookup(|k| (k == "MAILX_MASTER_KEY").then(|| "short".to_owned()))
                 .is_err()
         );
+    }
+
+    fn telemetry_config(extra: &[(&str, &str)]) -> ServerConfig {
+        ServerConfig::from_lookup(|key| {
+            if key == "MAILX_MASTER_KEY" {
+                return Some("ab".repeat(32));
+            }
+            extra
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn telemetry_is_optional_and_accepts_only_permitted_endpoints_and_service_ids() {
+        assert!(telemetry_config(&[]).telemetry.is_none());
+        assert!(
+            telemetry_config(&[("MAILX_TELEMETRY_URL", "https://reports.example")])
+                .telemetry
+                .is_none()
+        );
+        for (url, enabled) in [
+            ("https://reports.example/usage", true),
+            ("http://127.0.0.1:8080/usage", true),
+            ("http://localhost/usage", true),
+            ("http://[::1]/usage", true),
+            ("http://reports.example/usage", false),
+            ("https://", false),
+            ("https://user:pass@reports.example", false),
+            ("https://reports.example/#fragment", false),
+            ("not a URL", false),
+        ] {
+            let cfg = telemetry_config(&[
+                ("MAILX_TELEMETRY_URL", url),
+                ("MAILX_TELEMETRY_TOKEN", "mock-token"),
+            ]);
+            assert_eq!(cfg.telemetry.is_some(), enabled, "{url}");
+            if let Some(telemetry) = cfg.telemetry {
+                assert_eq!(telemetry.service_id, "mailx_web");
+                assert!(!telemetry.reporter_id.is_empty());
+            }
+        }
+        for service_id in ["a", "1mailx", "Mailx", "mail-x", &"x".repeat(65)] {
+            let cfg = telemetry_config(&[
+                ("MAILX_TELEMETRY_URL", "https://reports.example"),
+                ("MAILX_TELEMETRY_TOKEN", "mock-token"),
+                ("MAILX_TELEMETRY_SERVICE_ID", service_id),
+            ]);
+            assert!(cfg.telemetry.is_none(), "{service_id}");
+        }
+    }
+
+    #[test]
+    fn telemetry_secret_file_takes_precedence_and_failures_stay_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("telemetry-token");
+        let cfg = || {
+            let vars = crate::env_loader::expand_file_vars(
+                [
+                    ("MAILX_TELEMETRY_URL", "https://reports.example"),
+                    ("MAILX_TELEMETRY_TOKEN", "mock-env-token"),
+                    (TELEMETRY_TOKEN_FILE, file.to_str().unwrap()),
+                    ("MAILX_TELEMETRY_SERVICE_ID", "mailx_test2"),
+                    ("MAILX_TELEMETRY_REPORTER_ID", "test-node"),
+                ]
+                .map(|(key, val)| (key.to_owned(), val.to_owned()))
+                .into(),
+            )
+            .unwrap();
+            ServerConfig::from_lookup(|key| {
+                if key == "MAILX_MASTER_KEY" {
+                    return Some("ab".repeat(32));
+                }
+                vars.get(key).cloned()
+            })
+            .unwrap()
+        };
+        assert!(cfg().telemetry.is_none());
+        std::fs::write(&file, "  \n").unwrap();
+        assert!(cfg().telemetry.is_none());
+        std::fs::write(&file, " mock-file-token \n second line").unwrap();
+        let config = cfg();
+        assert!(!format!("{config:?}").contains("mock-file-token"));
+        let telemetry = config.telemetry.unwrap();
+        assert_eq!(telemetry.token.as_str(), "mock-file-token");
+        assert_eq!(telemetry.service_id, "mailx_test2");
+        assert_eq!(telemetry.reporter_id, "test-node");
     }
 
     #[test]

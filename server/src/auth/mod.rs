@@ -490,6 +490,24 @@ impl AuthStore {
         self.issue_session(&user_id, "local")
     }
 
+    pub fn oidc_actor_id_for_user(&self, user_id: &str) -> Option<String> {
+        let subject: String = self
+            .lock_conn()
+            .ok()?
+            .query_row(
+                "SELECT subject FROM auth_identities WHERE user_id = ?1 AND provider = 'oidc' LIMIT 1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let actor_id = subject
+            .rsplit_once('|')
+            .map(|(_, sub)| sub)
+            .unwrap_or(&subject)
+            .trim();
+        (!actor_id.is_empty()).then(|| actor_id.to_owned())
+    }
+
     pub fn login_or_provision_oidc(
         &self,
         subject: &str,
