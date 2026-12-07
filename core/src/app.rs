@@ -1570,6 +1570,11 @@ impl MailxCore {
         self.outbox.shutdown_idle()
     }
 
+    /// Removes retired, unused blobs without running startup recovery.
+    pub fn prune_retired_blobs(&self, min_age_secs: i64, limit: usize) -> Result<usize, AppError> {
+        self.accounts()?.prune_retired_blobs(min_age_secs, limit)
+    }
+
     pub fn cancel_shutdown(&self) {
         self.outbox.cancel_shutdown();
     }

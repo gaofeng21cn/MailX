@@ -269,6 +269,7 @@ function openSafeExternalTab(urlText: string): void {
 }
 
 const SSE_RECONNECT_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000]
+const SSE_HIDDEN_DISCONNECT_GRACE_MS = 60_000
 
 export class SseHub {
   private source: EventSource | null = null
@@ -276,7 +277,16 @@ export class SseHub {
   private totalSubscribers = 0
   private reconnectAttempt = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private hiddenDisconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private pausedForHidden = false
+  private needsResyncOnOpen = false
   private stopped = false
+  private visibilityBound = false
+  private readonly hiddenDisconnectGraceMs: number
+
+  constructor(options?: { hiddenDisconnectGraceMs?: number }) {
+    this.hiddenDisconnectGraceMs = options?.hiddenDisconnectGraceMs ?? SSE_HIDDEN_DISCONNECT_GRACE_MS
+  }
 
   subscribe<T>(event: string, listener: (payload: T) => void): () => void {
     let set = this.listeners.get(event)
@@ -288,6 +298,7 @@ export class SseHub {
     set.add(wrapped)
     this.totalSubscribers += 1
     this.stopped = false
+    this.bindVisibilityListener()
     this.ensureConnected()
 
     return () => {
@@ -301,8 +312,52 @@ export class SseHub {
     }
   }
 
+  private readonly onVisibilityChange = (): void => {
+    if (this.stopped || this.totalSubscribers === 0 || typeof document === 'undefined') return
+    if (document.visibilityState === 'hidden') {
+      if (this.hiddenDisconnectTimer !== null || this.pausedForHidden) return
+      this.hiddenDisconnectTimer = setTimeout(() => {
+        this.hiddenDisconnectTimer = null
+        if (this.stopped || this.totalSubscribers === 0) return
+        if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') return
+        this.pausedForHidden = true
+        this.needsResyncOnOpen = true
+        this.reconnectAttempt = 0
+        if (this.reconnectTimer !== null) {
+          clearTimeout(this.reconnectTimer)
+          this.reconnectTimer = null
+        }
+        if (this.source) {
+          this.source.close()
+          this.source = null
+        }
+      }, this.hiddenDisconnectGraceMs)
+      return
+    }
+    if (this.hiddenDisconnectTimer !== null) {
+      clearTimeout(this.hiddenDisconnectTimer)
+      this.hiddenDisconnectTimer = null
+    }
+    if (this.pausedForHidden) {
+      this.pausedForHidden = false
+      this.ensureConnected()
+    }
+  }
+
+  private bindVisibilityListener(): void {
+    if (this.visibilityBound || typeof document === 'undefined') return
+    document.addEventListener('visibilitychange', this.onVisibilityChange)
+    this.visibilityBound = true
+  }
+
+  private unbindVisibilityListener(): void {
+    if (!this.visibilityBound || typeof document === 'undefined') return
+    document.removeEventListener('visibilitychange', this.onVisibilityChange)
+    this.visibilityBound = false
+  }
+
   private ensureConnected(): void {
-    if (this.source || this.stopped || typeof EventSource === 'undefined') return
+    if (this.source || this.stopped || this.pausedForHidden || typeof EventSource === 'undefined') return
     const es = new EventSource('/api/v1/events', { withCredentials: true })
     es.addEventListener('mailx-state', (ev: MessageEvent) => {
       try {
@@ -331,8 +386,9 @@ export class SseHub {
     es.addEventListener('open', () => {
       // Our own reconnect creates a fresh stream without `Last-Event-ID`, so the
       // server cannot tell us it was a resume. Treat it as one.
-      const resumed = this.reconnectAttempt > 0
+      const resumed = this.reconnectAttempt > 0 || this.needsResyncOnOpen
       this.reconnectAttempt = 0
+      this.needsResyncOnOpen = false
       if (resumed) this.dispatchResync()
     })
     es.addEventListener('error', () => {
@@ -368,7 +424,14 @@ export class SseHub {
 
   close(): void {
     this.stopped = true
+    this.pausedForHidden = false
+    this.needsResyncOnOpen = false
     this.reconnectAttempt = 0
+    this.unbindVisibilityListener()
+    if (this.hiddenDisconnectTimer !== null) {
+      clearTimeout(this.hiddenDisconnectTimer)
+      this.hiddenDisconnectTimer = null
+    }
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
