@@ -93,6 +93,13 @@ impl ToolAudit for ServerToolAudit {
     }
 }
 
+fn inline_draft_matches(slot: &Arc<Mutex<Option<Uuid>>>, draft_id: &str) -> bool {
+    slot.lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|u| u.hyphenated().to_string() == draft_id)
+}
+
 fn build_user_tools(
     core: MailxCore,
     settings: Arc<SettingsStore>,
@@ -126,14 +133,7 @@ fn build_user_tools(
             .get()
             .is_ok_and(|s| s.settings.assistant.read_html)
     })
-    .with_draft_open_check(move |draft_id| {
-        let current = inline_draft
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .map(|u| u.hyphenated().to_string());
-        current.as_deref() == Some(draft_id)
-    })
+    .with_draft_open_check(move |draft_id| inline_draft_matches(&inline_draft, draft_id))
     .without_local_filesystem()
     .with_audit(Arc::new(ServerToolAudit {
         user_id: user_id.to_owned(),
@@ -213,6 +213,10 @@ impl UserRuntime {
         if let Ok(mut guard) = self.inline_draft.lock() {
             *guard = draft_id;
         }
+    }
+
+    pub fn is_inline_draft_open(&self, draft_id: &str) -> bool {
+        inline_draft_matches(&self.inline_draft, draft_id)
     }
 
     pub fn assistant(&self) -> Result<Assistant, AppError> {
