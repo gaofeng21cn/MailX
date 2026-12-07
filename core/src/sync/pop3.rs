@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     accounts::{AccountService, backend::MailBackend, lock_service, pop3::Pop3State},
-    events::{CoreEvent, Events, NewMail, NewMailMessage},
+    events::{CoreEvent, Events, NewMailMessage},
     mail::{BodyFailureCode, MailAddress, render},
     pop3::{self, Pop3Error, Session, identity},
     storage::{
@@ -876,6 +876,7 @@ fn arrival(message: &SequencedMessage) -> Option<NewMailMessage> {
         from,
         subject: message.header.subject.clone(),
         received_at: message.header.received_at.clone(),
+        is_priority: false,
     })
 }
 
@@ -933,19 +934,19 @@ fn announce(
     arrivals: Vec<NewMailMessage>,
     events: &Events,
 ) {
-    let account_name = {
+    let mail = {
         let service = lock_service(service);
-        match service.display_name(account_id) {
-            Ok(name) => name,
+        let Ok(account_name) = service.display_name(account_id) else {
+            return;
+        };
+        match service.prepare_new_mail(account_id, account_name, arrivals) {
+            Ok(mail) => mail,
             Err(_) => return,
         }
     };
-    events.emit(&CoreEvent::NewMail(NewMail {
-        account_id: account_id.to_owned(),
-        account_name,
-        count: arrivals.len() as u32,
-        messages: arrivals,
-    }));
+    if let Some(mail) = mail {
+        events.emit(&CoreEvent::NewMail(mail));
+    }
 }
 
 fn now() -> String {
@@ -2073,6 +2074,94 @@ mod tests {
             .find(|row| row.message_id.as_deref() == Some(moved.as_str()))
             .unwrap();
         assert!(row.deleted_locally_at.is_some());
+        assert_eq!(dele_count(&seen), 0, "keepForever must never send DELE");
+    }
+
+    #[test]
+    fn mail_restored_from_the_local_trash_is_not_fetched_again() {
+        let (harness, seen, runtime) = harness(
+            Script::new("alice", SUITE)
+                .with_messages(vec![message("m1", "First"), message("m2", "Second")]),
+        );
+        assert!(matches!(sync(&harness, &runtime), Round::Synced));
+        let stored = messages(&harness);
+        let restored = stored
+            .iter()
+            .find(|mail| mail.subject == "First")
+            .unwrap()
+            .id
+            .clone();
+        let folders = lock_service(&harness.service)
+            .mail_folders(&harness.account_id)
+            .unwrap();
+        let folder = |role: crate::mail::FolderRole| {
+            folders
+                .iter()
+                .find(|folder| folder.role == role)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let inbox = folder(crate::mail::FolderRole::Inbox);
+        let trash = folder(crate::mail::FolderRole::Trash);
+
+        let moved = lock_service(&harness.service)
+            .schedule_move(
+                std::slice::from_ref(&restored),
+                &trash,
+                crate::storage::moves::MoveMode::All,
+                Utc::now(),
+                chrono::Duration::seconds(5),
+            )
+            .unwrap();
+        assert!(moved.immediate);
+        let back = lock_service(&harness.service)
+            .schedule_move(
+                std::slice::from_ref(&restored),
+                &inbox,
+                crate::storage::moves::MoveMode::All,
+                Utc::now(),
+                chrono::Duration::seconds(5),
+            )
+            .unwrap();
+        assert!(back.immediate, "a POP3 restore is done at once");
+        assert_eq!(back.server_copies_gone, 0);
+        assert_eq!(link_state(&harness, &restored), "linked");
+
+        // The server still lists both UIDLs; the round must neither download the
+        // restored message again nor store a second row for it.
+        let retr_before = seen
+            .commands()
+            .iter()
+            .filter(|line| line.starts_with("RETR"))
+            .count();
+        assert!(matches!(sync(&harness, &runtime), Round::Synced));
+        let retr_after = seen
+            .commands()
+            .iter()
+            .filter(|line| line.starts_with("RETR"))
+            .count();
+        assert_eq!(
+            retr_after, retr_before,
+            "a restored message was fetched again"
+        );
+
+        // Both fixtures share one `Date:` header, so `received_at` ties and the
+        // list breaks the tie on `m.id`, a random UUID. Compare the set, as
+        // `unread` does, instead of an order the fixture never fixed.
+        let mut inbox_subjects = folder_messages(&harness, crate::mail::FolderRole::Inbox);
+        inbox_subjects.sort();
+        assert_eq!(inbox_subjects, ["First", "Second"]);
+        assert_eq!(
+            folder_messages(&harness, crate::mail::FolderRole::Trash),
+            Vec::<String>::new()
+        );
+        let row = ledger(&harness)
+            .into_iter()
+            .find(|row| row.message_id.as_deref() == Some(restored.as_str()))
+            .unwrap();
+        assert!(row.deleted_locally_at.is_none());
+        assert_eq!(row.state, crate::storage::pop3::Pop3LedgerState::Fetched);
         assert_eq!(dele_count(&seen), 0, "keepForever must never send DELE");
     }
 }

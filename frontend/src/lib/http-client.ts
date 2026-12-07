@@ -29,6 +29,8 @@ import type {
   ConfirmOAuthMailbox,
   ConnectionInput,
   ContactAggregation,
+  SenderRuleState,
+  SenderRulesSnapshot,
   ContactSuggestion,
   ConversationDetail,
   ConversationList,
@@ -271,21 +273,57 @@ function openSafeExternalTab(urlText: string): void {
 const SSE_RECONNECT_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000]
 const SSE_HIDDEN_DISCONNECT_GRACE_MS = 60_000
 
+type SessionProbe = () => Promise<{ authenticated: boolean }>
+
+export type SseHubOptions = {
+  /** Answers whether the session is still valid after the stream closes; tests replace it. */
+  probeSession?: SessionProbe
+  hiddenDisconnectGraceMs?: number
+}
+
+const SESSION_PROBE_TIMEOUT_MS = 5_000
+
+/**
+ * `/api/v1/auth/session` answers 200 with `authenticated: false` for an expired
+ * cookie, so the status alone never says whether the session survived. Anything
+ * unreadable counts as alive: a wrong "expired" would log the user out.
+ */
+async function fetchSessionVerdict(): Promise<{ authenticated: boolean }> {
+  const response = await window.fetch('/api/v1/auth/session', {
+    credentials: 'same-origin',
+    signal: AbortSignal.timeout(SESSION_PROBE_TIMEOUT_MS),
+  })
+  if (response.status === 401) return { authenticated: false }
+  if (!response.ok) return { authenticated: true }
+  const envelope = (await response.json()) as { ok?: boolean; data?: { authenticated?: unknown } }
+  if (envelope.ok === false) return { authenticated: true }
+  return { authenticated: envelope.data?.authenticated !== false }
+}
+
 export class SseHub {
   private source: EventSource | null = null
   private listeners = new Map<string, Set<(payload: unknown) => void>>()
   private totalSubscribers = 0
   private reconnectAttempt = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private stopped = false
+  /** Some connection has opened, so there is a session whose validity can be checked. */
+  private everOpened = false
+  /** The stream was closed with subscribers still gone; events may have passed. */
+  private missedWhileClosed = false
+  private probingSession = false
+  /** Bumped whenever a connection starts or the hub closes, so a slow probe cannot act on a newer stream. */
+  private generation = 0
+  private readonly probeSession: SessionProbe
   private hiddenDisconnectTimer: ReturnType<typeof setTimeout> | null = null
   private pausedForHidden = false
   private needsResyncOnOpen = false
-  private stopped = false
   private visibilityBound = false
   private readonly hiddenDisconnectGraceMs: number
 
-  constructor(options?: { hiddenDisconnectGraceMs?: number }) {
-    this.hiddenDisconnectGraceMs = options?.hiddenDisconnectGraceMs ?? SSE_HIDDEN_DISCONNECT_GRACE_MS
+  constructor(options: SseHubOptions = {}) {
+    this.probeSession = options.probeSession ?? fetchSessionVerdict
+    this.hiddenDisconnectGraceMs = options.hiddenDisconnectGraceMs ?? SSE_HIDDEN_DISCONNECT_GRACE_MS
   }
 
   subscribe<T>(event: string, listener: (payload: T) => void): () => void {
@@ -307,6 +345,9 @@ export class SseHub {
         this.totalSubscribers = Math.max(0, this.totalSubscribers - 1)
       }
       if (this.totalSubscribers === 0) {
+        // Ordinary component churn, not a logout: the next subscriber reopens the
+        // stream, and whatever happened in between has to be re-read.
+        if (this.everOpened) this.missedWhileClosed = true
         this.close()
       }
     }
@@ -358,6 +399,7 @@ export class SseHub {
 
   private ensureConnected(): void {
     if (this.source || this.stopped || this.pausedForHidden || typeof EventSource === 'undefined') return
+    this.generation += 1
     const es = new EventSource('/api/v1/events', { withCredentials: true })
     es.addEventListener('mailx-state', (ev: MessageEvent) => {
       try {
@@ -384,22 +426,59 @@ export class SseHub {
     // trusted until it re-reads state.
     es.addEventListener('resync', () => this.dispatchResync())
     es.addEventListener('open', () => {
+      this.everOpened = true
       // Our own reconnect creates a fresh stream without `Last-Event-ID`, so the
-      // server cannot tell us it was a resume. Treat it as one.
-      const resumed = this.reconnectAttempt > 0 || this.needsResyncOnOpen
+      // server cannot tell us it was a resume. Treat it as one — and likewise a
+      // stream reopened after every subscriber went away, which has the same gap.
+      const resumed = this.reconnectAttempt > 0 || this.missedWhileClosed || this.needsResyncOnOpen
       this.reconnectAttempt = 0
+      this.missedWhileClosed = false
       this.needsResyncOnOpen = false
       if (resumed) this.dispatchResync()
     })
+    let reportedClosed = false
     es.addEventListener('error', () => {
       // While CONNECTING the browser retries on its own (and resumes with
       // Last-Event-ID). CLOSED means it gave up — a 401, a proxy error, or a
       // server restart — and nothing would ever reconnect without help.
       if (es.readyState !== EventSource.CLOSED) return
+      if (reportedClosed) return
+      reportedClosed = true
       if (this.source === es) this.source = null
-      this.scheduleReconnect()
+      void this.handleClosed()
     })
     this.source = es
+  }
+
+  private async handleClosed(): Promise<void> {
+    if (this.stopped || this.totalSubscribers === 0) return
+    if (this.pausedForHidden) return
+    if (!this.everOpened) {
+      // The signed-out first load never opens; probing it would repeat on every
+      // retry without telling us anything new.
+      this.scheduleReconnect()
+      return
+    }
+    if (this.probingSession) return
+    this.probingSession = true
+    const generation = this.generation
+    try {
+      const verdict = await this.probeSession()
+      // A probe that answers after the tab reconnected or the user signed in
+      // again describes a session that has already been replaced.
+      if (this.stopped || generation !== this.generation) return
+      if (!verdict.authenticated) {
+        // The session is gone: cached mail belongs to the previous session.
+        notifyWebSessionExpired()
+        this.close()
+        return
+      }
+    } catch {
+      // A failed probe is just another transient failure.
+    } finally {
+      this.probingSession = false
+    }
+    if (generation === this.generation) this.scheduleReconnect()
   }
 
   private scheduleReconnect(): void {
@@ -426,6 +505,7 @@ export class SseHub {
     this.stopped = true
     this.pausedForHidden = false
     this.needsResyncOnOpen = false
+    this.generation += 1
     this.reconnectAttempt = 0
     this.unbindVisibilityListener()
     if (this.hiddenDisconnectTimer !== null) {
@@ -664,7 +744,7 @@ export function createHttpClient(): MailxClient {
     updateConnection: (request: UpdateConnectionRequest) => rpc<Account>('accounts_update_connection', { request }),
     updateProfile: (request: UpdateProfileRequest) => rpc<Account>('accounts_update_profile', { request }),
     removeAccount: (request: RemoveAccountRequest) => rpc<AccountRemoval>('accounts_remove', { request }),
-    onAccountRemoved: (listener) => sse.subscribe<AccountRemoval>('mailx://account-removed', listener),
+    onAccountRemoved: (listener) => sse.subscribe<AccountRemoval>(HOST_EVENTS.accountRemoved, listener),
     listFolders: (accountId) => rpc<Folder[]>('folders_list', { accountId }),
     createLocalFolder: () => unsupportedInWeb(),
     renameLocalFolder: () => unsupportedInWeb(),
@@ -676,7 +756,7 @@ export function createHttpClient(): MailxClient {
     exportLocalFolder: () => unsupportedInWeb(),
     listSyncStates: () => rpc<AccountSyncState[]>('sync_states'),
     setFlag: (emailId, flag, wanted) => rpc('emails_set_flag', { emailId, flag, wanted }),
-    onFlagWriteBack: (listener) => sse.subscribe<FlagWriteBack>('mailx://flags', listener),
+    onFlagWriteBack: (listener) => sse.subscribe<FlagWriteBack>(HOST_EVENTS.flags, listener),
     deleteEmails: (emailIds, confirmedPermanent, partial = false) =>
       rpc<EmailDeletion>('emails_delete', { emailIds, confirmedPermanent, partial }),
     undoDelete: (batchId) => rpc<void>('emails_undo_delete', { batchId }),
@@ -697,14 +777,16 @@ export function createHttpClient(): MailxClient {
     },
     undoVerificationCodeDelete: (batchId) => rpc<void>('emails_undo_verification_code_delete', { batchId }),
     onVerificationCodeCopied: (listener) =>
-      sse.subscribe<VerificationCodeCopyOutcome>('mailx://verification-code-copied', listener),
+      sse.subscribe<VerificationCodeCopyOutcome>(HOST_EVENTS.verificationCodeCopied, listener),
     onVerificationCodeChanged: (listener) =>
-      sse.subscribe<{ emailIds: string[] }>('mailx://verification-code-changed', listener),
+      sse.subscribe<{ emailIds: string[] }>(HOST_EVENTS.verificationCodeChanged, listener),
     archiveEmails: (emailIds, partial = false) => rpc<ArchiveOutcome>('emails_archive', { emailIds, partial }),
     unarchiveEmails: (emailIds, partial = false) => rpc<ArchiveOutcome>('emails_unarchive', { emailIds, partial }),
     setFlags: (emailIds, flag, wanted) => rpc<FlagBatchOutcome>('emails_set_flags', { emailIds, flag, wanted }),
     markScopeRead: (scope: MarkReadScope) => rpc<MarkScopeReadOutcome>('emails_mark_scope_read', { scope }),
     selectEmails: (query) => rpc<EmailSelection>('emails_select', { query }),
+    listSenderRules: () => rpc<SenderRulesSnapshot>('contacts_list_sender_rules'),
+    setSenderRule: (address, isPriority, isBlocked) => rpc<SenderRuleState>('contacts_set_sender_rule', { address, isPriority, isBlocked }),
     listContactAggregations: () => rpc<ContactAggregation[]>('contacts_list_aggregations'),
     setContactAggregation: (address, aggregated) => rpc<void>('contacts_set_aggregation', { address, aggregated }),
     suggestContacts: (query, limit) =>
@@ -716,10 +798,10 @@ export function createHttpClient(): MailxClient {
       rpc<SnoozeOutcome>('emails_unsnooze', { emailIds, partial }),
     undoSnooze: (undoToken) => rpc<void>('emails_undo_snooze', { undoToken }),
     acknowledgeSnooze: (emailIds) => rpc<void>('emails_acknowledge_snooze', { emailIds }),
-    onSnoozeDue: (listener) => sse.subscribe<SnoozeDue>('mailx://snooze-due', listener),
-    onMailStateChanged: (listener) => sse.subscribe<MailStateChanged>('mailx://mail-state-changed', listener),
-    onDeletions: (listener) => sse.subscribe<MessagesDeleted>('mailx://deletions', listener),
-    onMoves: (listener) => sse.subscribe<MessagesMoved>('mailx://moves', listener),
+    onSnoozeDue: (listener) => sse.subscribe<SnoozeDue>(HOST_EVENTS.snoozeDue, listener),
+    onMailStateChanged: (listener) => sse.subscribe<MailStateChanged>(HOST_EVENTS.mailStateChanged, listener),
+    onDeletions: (listener) => sse.subscribe<MessagesDeleted>(HOST_EVENTS.deletions, listener),
+    onMoves: (listener) => sse.subscribe<MessagesMoved>(HOST_EVENTS.moves, listener),
     refreshSync: (accountId) => rpc<void>('sync_refresh', { accountId }),
     listBackfillTasks: () => rpc<AccountBackfillTask[]>('sync_backfill_tasks'),
     loadOlderFolder: (folderId) => rpc<AccountBackfillTask[]>('sync_load_older_folder', { folderId }),
@@ -737,9 +819,11 @@ export function createHttpClient(): MailxClient {
         },
       )
       triggerBrowserDownload(blob, filename === 'download.bin' ? 'attachments.zip' : filename)
+      // The browser starts a download from wherever its own setting points; this
+      // client neither chooses the directory nor learns where the file landed.
       return {
         status: 'saved',
-        usedDefaultDirectory: true,
+        usedDefaultDirectory: false,
         fallbackFromMissingDirectory: false,
       }
     },
@@ -748,9 +832,10 @@ export function createHttpClient(): MailxClient {
         `/api/v1/emails/${encodeURIComponent(emailId)}/attachments/${encodeURIComponent(attachmentId)}/download`,
       )
       triggerBrowserDownload(blob, filename)
+      // As above: the outcome only means the browser accepted the download.
       return {
         status: 'saved',
-        usedDefaultDirectory: true,
+        usedDefaultDirectory: false,
         fallbackFromMissingDirectory: false,
       }
     },
@@ -786,7 +871,7 @@ export function createHttpClient(): MailxClient {
       rpc<AiModel[] | null>('ai_list_models', { connectionId, source }),
     aiTest: (connectionId, modelId) => rpc<AiTestResult>('ai_test', { connectionId, modelId }),
     aiProviderIcon: (providerId) => rpc<AiProviderIcon | null>('ai_provider_icon', { providerId }),
-    onSyncState: (listener) => sse.subscribe<AccountSyncState>('mailx://sync-state', listener),
+    onSyncState: (listener) => sse.subscribe<AccountSyncState>(HOST_EVENTS.syncState, listener),
     onResync: (listener) => sse.subscribe<unknown>(HOST_EVENTS.resync, () => listener()),
     listEmails: (query: EmailListQuery) =>
       requestJson<EmailPage>('/api/v1/emails/query', { method: 'POST', body: JSON.stringify(query) }),
@@ -795,7 +880,7 @@ export function createHttpClient(): MailxClient {
     getConversation: (emailId) => rpc<ConversationPage>('emails_get_conversation', { emailId }),
     fetchBody: (emailId) => rpc<EmailDetail>('emails_fetch_body', { emailId }),
     requestPreviews: (emailIds) => rpc<void>('emails_request_previews', { emailIds }),
-    onEmailPreviews: (listener) => sse.subscribe<EmailPreviews>('mailx://email-previews', listener),
+    onEmailPreviews: (listener) => sse.subscribe<EmailPreviews>(HOST_EVENTS.emailPreviews, listener),
     prepareBody: (emailId, loadRemoteImages = false, translation) =>
       requestJson<{ documentToken: string }>(`/api/v1/emails/${encodeURIComponent(emailId)}/body/prepare`, {
         method: 'POST',
@@ -819,14 +904,16 @@ export function createHttpClient(): MailxClient {
       openSafeExternalTab(res.url)
       return { mailto: null }
     },
-    onLinkRequest: (listener) => sse.subscribe<BodyLinkRequest>('mailx://link-request', listener),
+    onLinkRequest: (listener) => sse.subscribe<BodyLinkRequest>(HOST_EVENTS.linkRequest, listener),
     getCalendarItems: (emailId) => rpc<DetectedActionItem[]>('mail_get_calendar_items', { emailId }),
     listDocumentActions: (emailId, documentToken) =>
       rpc<DocumentActions>('mail_list_document_actions', { emailId, documentToken }),
     onActionItemRequest: (listener) =>
-      sse.subscribe<BodyActionItemRequest>('mailx://action-item-request', listener),
+      sse.subscribe<BodyActionItemRequest>(HOST_EVENTS.actionItemRequest, listener),
     setActionItemStatus: (emailId, itemId, status: ActionItemStatus) =>
       rpc<void>('mail_set_action_item_status', { emailId, itemId, status }),
+    // In the browser both actions hand the same `.ics` download to the browser;
+    // "open in calendar" only differs by what the user does with the file.
     async openActionItemCalendar(input: ActionItemExportInput): Promise<'saved' | 'cancelled'> {
       const { blob, filename } = await requestBinary('/api/v1/action-items/ics', {
         method: 'POST',
@@ -861,11 +948,14 @@ export function createHttpClient(): MailxClient {
       requestJson<SettingsSnapshot>('/api/v1/settings', { method: 'PATCH', body: JSON.stringify(settings) }),
     pickDownloadDirectory: async () => null,
     clearDownloadDirectory: () => rpc<SettingsSnapshot>('settings_clear_download_directory'),
+    // `available: false` is the whole answer: a browser cannot register autostart.
     getAutostart: async (): Promise<AutostartSnapshot> => ({ enabled: false, available: false }),
     setAutostart: async (): Promise<AutostartSnapshot> => ({ enabled: false, available: false }),
     onSettingsChanged: async (listener) => sse.subscribe<{ revision: number }>(HOST_EVENTS.settingsChanged, listener),
-    testNotification: async () => undefined,
-    previewSound: async () => undefined,
+    // The browser shows no notifications of its own, so both fail rather than
+    // let the settings pane report a sample that was never delivered.
+    testNotification: () => unsupportedInWeb<void>(),
+    previewSound: () => unsupportedInWeb<void>(),
     onNotificationOpen: (_listener: (request: NotificationOpen) => void, onReady?: () => void) => {
       onReady?.()
       return () => undefined
