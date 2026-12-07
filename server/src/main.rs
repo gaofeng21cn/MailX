@@ -10,6 +10,7 @@ mod mcp_http;
 mod mcp_oauth_http;
 mod secret_store;
 mod state;
+mod telemetry;
 mod tenant_manager;
 
 use std::io::{Read, Write};
@@ -211,6 +212,10 @@ fn run_server() -> ExitCode {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut main_rx = shutdown_rx.clone();
         let mut body_rx = shutdown_rx.clone();
+        let telemetry_task = state.telemetry.as_ref().map(|telemetry| {
+            let telemetry = Arc::clone(telemetry);
+            tokio::spawn(async move { telemetry.run(shutdown_rx).await })
+        });
 
         let main_app = api::router(Arc::clone(&state))
             .into_make_service_with_connect_info::<SocketAddr>();
@@ -241,6 +246,12 @@ fn run_server() -> ExitCode {
         })
         .await;
 
+        if let Some(task) = telemetry_task {
+            let _ = task.await;
+        }
+        if let Some(telemetry) = &state.telemetry {
+            telemetry.flush_now().await;
+        }
         state.tenants.shutdown_all().await;
         drop(state);
         eprintln!("[mailx-server] graceful shutdown complete.");

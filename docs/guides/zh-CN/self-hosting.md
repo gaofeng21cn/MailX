@@ -63,6 +63,14 @@ docker compose -f compose.example.yaml exec mailx cat /data/auth/local-setup.tok
 
 使用内网邮件、身份或 AI 服务时，优先在 `MAILX_ALLOWED_PRIVATE_HOSTS` 中逐一列出可信主机。只有允许所有实例用户访问其内网时才打开全局选项。自定义代理需单独开启。Web 账户与安全设置及 MCP 设置会显示实例当前配置。
 
+### 可选的用量汇报
+
+将 `MAILX_TELEMETRY_URL` 设为完整接收端地址，包含 `/api/v2/companion/usage-reports`，并通过 `MAILX_TELEMETRY_TOKEN_FILE` 或 `MAILX_TELEMETRY_TOKEN` 提供接收令牌。两者同时设置时，以文件第一行为准。接收端使用 HTTPS，本地测试可用回环 HTTP。缺少接收端地址或令牌时，汇报保持关闭。
+
+`MAILX_TELEMETRY_SERVICE_ID` 默认是 `mailx_web`，长度为 2–64 个字符，以 ASCII 小写字母开头，只允许 ASCII 小写字母、数字和下划线。`MAILX_TELEMETRY_REPORTER_ID` 依次默认使用主机名和 `mailx-server`。同一服务有多个实例时，请设置不同的汇报器标识。
+
+MailX 按 OIDC subject 汇总通过鉴权的 Web 和远程 MCP 活动，每 15 分钟及优雅关停时汇报。超过 15 分钟无活动后，下一次请求开启新会话。失败批次仅记录服务端警告并丢弃，Web 和邮件操作照常运行。
+
 ### 网络兼容
 
 本地 TUN 代理（Clash/Mihomo、sing-box 等）会把 IMAP、SMTP 和远程图片的主机名解析到自己的 fake-IP 网段（`198.18.0.0/15`、`2001:2::/48`）。对这些目标，MailX 接受 fake-IP 地址，但只限以主机名给出的连接：TLS 仍按原主机名验证证书，地址映射不能把连接改到未经验证的对端。目标直接写成 fake-IP 字面地址时仍被拒绝，链路本地和云元数据地址始终拦截。
