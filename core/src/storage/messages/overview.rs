@@ -5,6 +5,8 @@
 //! current UIDVALIDITY generation, present on the server, not deleted locally.
 //! Inbox queries also leave out mail archived on this device, as the inbox
 //! list does; junk and trash are other folder roles and never match.
+use std::collections::BTreeSet;
+
 use rusqlite::{OptionalExtension, params, params_from_iter, types::Value};
 
 use super::{
@@ -485,23 +487,26 @@ impl Storage {
         if candidates.is_empty() {
             return Ok(vec![]);
         }
-        let mut statement = self.db.prepare(&format!(
-            "WITH k AS (SELECT value AS address FROM json_each(?1)),
-                  s AS (SELECT m.to_addresses, m.cc_addresses {VISIBLE_MESSAGES} AND {SENT}),
-                  l AS (SELECT o.envelope {LOCAL_COPIES})
-             SELECT lower(json_extract(j.value, '$.address')) AS address FROM s, json_each(s.to_addresses) j
-             UNION
-             SELECT lower(json_extract(j.value, '$.address')) FROM s, json_each(s.cc_addresses) j
-             UNION
-             SELECT lower(j.value) FROM l, json_each(l.envelope, '$.recipients') j WHERE {EXPLICIT_RECIPIENT}
-             INTERSECT SELECT address FROM k"
+        let candidates: BTreeSet<_> = candidates.iter().collect();
+        let mut by_recipient = self.db.prepare_cached(&format!(
+            "SELECT 1 {VISIBLE_MESSAGES} AND {SENT} AND (
+                 EXISTS (SELECT 1 FROM json_each(m.to_addresses) j
+                         WHERE lower(json_extract(j.value, '$.address')) = ?1)
+              OR EXISTS (SELECT 1 FROM json_each(m.cc_addresses) j
+                         WHERE lower(json_extract(j.value, '$.address')) = ?1)) LIMIT 1"
         ))?;
-        let candidates = serde_json::to_string(candidates)
-            .map_err(|_| AppError::new(crate::ErrorCode::Internal))?;
-        let rows = statement
-            .query_map([candidates], |row| row.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let mut by_copy = self.db.prepare_cached(&format!(
+            "SELECT 1 {LOCAL_COPIES} AND EXISTS (
+                 SELECT 1 FROM json_each(o.envelope, '$.recipients') j
+                 WHERE {EXPLICIT_RECIPIENT} AND lower(j.value) = ?1) LIMIT 1"
+        ))?;
+        let mut sent_to = Vec::new();
+        for address in candidates {
+            if by_recipient.exists([address])? || by_copy.exists([address])? {
+                sent_to.push(address.clone());
+            }
+        }
+        Ok(sent_to)
     }
 
     /// Which of `candidates` (lowercased) appear on any message of the
@@ -540,5 +545,60 @@ impl Storage {
     /// Every account's own addresses (primary and aliases), lowercased.
     pub(crate) fn overview_own_addresses(&self) -> Result<Vec<String>, AppError> {
         self.own_addresses(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_sent_to_matches_visible_sent_to_cc_and_explicit_local_recipients() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Storage::open(directory.path()).unwrap();
+        store.db.execute_batch(
+            "INSERT INTO accounts(id, revision, display_name, email_address, mailbox_source_id, created_at, updated_at)
+                 VALUES ('account', 1, 'Test', 'me@example.test', 'source', 't', 't');
+             INSERT INTO folders(id, account_id, mailbox_source_id, remote_name, name, role,
+                 selectable, attributes, unread_count, total_count, synced_at)
+                 VALUES ('sent', 'account', 'source', 'Sent', 'Sent', 'sent', 1, '[]', 0, 1, 't'),
+                        ('inbox', 'account', 'source', 'INBOX', 'Inbox', 'inbox', 1, '[]', 0, 1, 't');
+             INSERT INTO messages(id, account_id, mailbox_source_id, folder_id, uid_validity, uid,
+                 subject, from_address, to_addresses, cc_addresses, reply_to_addresses, received_at,
+                 is_read, is_flagged, flags, has_attachment, remote_state, updated_at)
+                 VALUES ('sent-message', 'account', 'source', 'sent', 1, 1, 'sent', 'me@example.test',
+                         '[{\"address\":\"TO@example.test\"}]', '[{\"address\":\"CC@example.test\"}]',
+                         '[]', 't', 0, 0, '[]', 0, 'present', 't'),
+                        ('inbox-message', 'account', 'source', 'inbox', 1, 1, 'received', 'me@example.test',
+                         '[{\"address\":\"inbox@example.test\"}]', '[]', '[]', 't', 0, 0, '[]', 0, 'present', 't');
+             INSERT INTO outbox(id, account_id, client_mutation_id, queue_canonical, message_id,
+                 snapshot_hash, snapshot_size, envelope, subject, recipients_preview, recipient_count,
+                 state, not_before, first_queued_at, accepted_at, created_at, updated_at)
+                 VALUES ('11111111-1111-4111-8111-111111111111', 'account',
+                         '22222222-2222-4222-8222-222222222222', '{}', '<local@example.test>',
+                         printf('%064x', 0), 1,
+                         '{\"recipients\":[\"Explicit@example.test\",\"auto-bcc@example.test\"],\"explicitRecipientCount\":1}',
+                         'local', '[]', 1, 'accepted', 't', 't', 't', 't', 't');",
+        ).unwrap();
+        let candidates = [
+            "to@example.test",
+            "TO@example.test",
+            "cc@example.test",
+            "explicit@example.test",
+            "auto-bcc@example.test",
+            "inbox@example.test",
+            "missing@example.test",
+            "to@example.test",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            store.overview_sent_to(&candidates).unwrap(),
+            [
+                "cc@example.test",
+                "explicit@example.test",
+                "to@example.test"
+            ],
+        );
+        assert!(store.overview_sent_to(&[]).unwrap().is_empty());
     }
 }

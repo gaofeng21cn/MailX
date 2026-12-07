@@ -106,6 +106,14 @@ impl AccountService {
         self.storage.set_diagnostics(sink);
     }
 
+    pub(crate) fn prune_retired_blobs(
+        &self,
+        min_age_secs: i64,
+        limit: usize,
+    ) -> Result<usize, AppError> {
+        self.storage.prune_retired_blobs(min_age_secs, limit)
+    }
+
     pub fn list(&self) -> Result<Vec<Account>, AppError> {
         self.storage
             .account_ids()?
