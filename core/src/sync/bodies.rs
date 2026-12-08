@@ -60,6 +60,12 @@ enum ReadMode {
     Foreground,
     CachedOnly,
     Prefetch,
+    Neighbor,
+}
+
+enum PrefetchTarget {
+    Inbox,
+    Neighbors(String),
 }
 
 #[derive(Clone)]
@@ -67,6 +73,7 @@ struct Token {
     id: Uuid,
     identity: BodyIdentity,
     prefetch: bool,
+    warm_only: bool,
 }
 
 struct Flight {
@@ -101,6 +108,13 @@ impl IdleBodySession {
         self.mailbox_source_id == identity.mailbox_source_id
             && self.account_revision == identity.account_revision
             && self.last_used.elapsed() < BODY_SESSION_IDLE_TTL
+    }
+
+    fn selected_matches(&self, identity: &BodyIdentity) -> bool {
+        self.matches_account(identity)
+            && self.selected.as_ref().is_some_and(|(folder, validity)| {
+                folder == &identity.remote_name && *validity == identity.uid_validity
+            })
     }
 }
 
@@ -388,6 +402,51 @@ impl BodyManager {
     pub(crate) fn prefetch_inbox(
         self: &Arc<Self>,
         account_id: String,
+        on_cached: impl FnMut(Vec<String>) + Send + 'static,
+    ) {
+        self.start_prefetch(account_id, PrefetchTarget::Inbox, on_cached);
+    }
+
+    pub(crate) fn prefetch_neighbors(
+        self: &Arc<Self>,
+        id: String,
+        on_cached: impl FnMut(Vec<String>) + Send + 'static,
+    ) {
+        if !self
+            .shared
+            .flights
+            .lock()
+            .is_ok_and(|flights| flights.prefetch_enabled && !flights.idle_sessions.is_empty())
+        {
+            return;
+        }
+        let manager = self.clone();
+        self.runtime.spawn_blocking(move || {
+            let Some(service) = manager.shared.service.upgrade() else {
+                return;
+            };
+            let Ok(identity) = crate::accounts::lock_service(&service).body_identity(&id) else {
+                return;
+            };
+            if manager.shared.flights.lock().is_ok_and(|flights| {
+                flights
+                    .idle_sessions
+                    .get(&identity.account_id)
+                    .is_some_and(|idle| idle.selected_matches(&identity))
+            }) {
+                manager.start_prefetch(
+                    identity.account_id,
+                    PrefetchTarget::Neighbors(id),
+                    on_cached,
+                );
+            }
+        });
+    }
+
+    fn start_prefetch(
+        self: &Arc<Self>,
+        account_id: String,
+        target: PrefetchTarget,
         mut on_cached: impl FnMut(Vec<String>) + Send + 'static,
     ) {
         let Ok(mut flights) = self.shared.flights.lock() else {
@@ -422,7 +481,9 @@ impl BodyManager {
                 account_id: account.clone(),
                 run_id,
             };
-            manager.prefetch_recent(&account, &mut on_cached).await;
+            manager
+                .prefetch_recent(&account, target, &mut on_cached)
+                .await;
         });
         flights
             .prefetch_accounts
@@ -446,16 +507,24 @@ impl BodyManager {
     async fn prefetch_recent(
         &self,
         account_id: &str,
+        target: PrefetchTarget,
         on_cached: &mut (impl FnMut(Vec<String>) + Send),
     ) {
         let Some(service) = self.shared.service.upgrade() else {
             return;
         };
         let account = account_id.to_owned();
+        let mode = match target {
+            PrefetchTarget::Inbox => ReadMode::Prefetch,
+            PrefetchTarget::Neighbors(_) => ReadMode::Neighbor,
+        };
         let candidates = self
             .runtime
             .spawn_blocking(move || {
                 let service = crate::accounts::lock_service(&service);
+                if let PrefetchTarget::Neighbors(id) = target {
+                    return service.body_prefetch_neighbors(&id);
+                }
                 let info = service.get(&account)?;
                 if !info
                     .connection
@@ -493,10 +562,7 @@ impl BodyManager {
             if attempted_any && !PREFETCH_PACE.is_zero() {
                 tokio::time::sleep(PREFETCH_PACE).await;
             }
-            match self
-                .register(id.clone(), ReadMode::Prefetch, Instant::now())
-                .await
-            {
+            match self.register(id.clone(), mode, Instant::now()).await {
                 Ok(Some((waiter, _))) => {
                     attempted_any = true;
                     match wait_for_body(waiter).await {
@@ -635,10 +701,11 @@ fn register(
     let diagnostic_mode = match mode {
         ReadMode::Foreground => BodyFetchMode::Foreground,
         ReadMode::CachedOnly => BodyFetchMode::Refresh,
-        ReadMode::Prefetch => BodyFetchMode::Prefetch,
+        ReadMode::Prefetch | ReadMode::Neighbor => BodyFetchMode::Prefetch,
     };
     let mut flights = shared.flights.lock().map_err(|_| internal())?;
-    let prefetch = mode == ReadMode::Prefetch;
+    let prefetch = matches!(mode, ReadMode::Prefetch | ReadMode::Neighbor);
+    let warm_only = mode == ReadMode::Neighbor;
     if prefetch {
         if !flights.prefetch_enabled
             || flights
@@ -648,13 +715,24 @@ fn register(
         {
             return Err(AppError::new(ErrorCode::Conflict));
         }
+        if warm_only
+            && !flights
+                .idle_sessions
+                .get(&identity.account_id)
+                .is_some_and(|idle| idle.selected_matches(&identity))
+        {
+            return Ok(None);
+        }
         if flights
             .prefetch_skipped
             .get(&identity.account_id)
             .is_some_and(|skipped| skipped.contains(id))
-            || identity
-                .size
-                .is_none_or(|size| size > PREFETCH_MAX_BYTES as u64)
+        {
+            return Ok(None);
+        }
+        if identity
+            .size
+            .is_none_or(|size| size > PREFETCH_MAX_BYTES as u64)
             || !service
                 .get(&identity.account_id)?
                 .connection
@@ -754,6 +832,7 @@ fn register(
         id: Uuid::new_v4(),
         identity,
         prefetch,
+        warm_only,
     };
     let (result, waiter) = watch::channel(None);
     let work_token = token.clone();
@@ -1152,11 +1231,14 @@ async fn fetch_imap_body(
             cache_idle_session(shared, token, idle);
             return Ok(result);
         }
-        if !result.as_ref().is_err_and(retryable) {
+        if token.warm_only || !result.as_ref().is_err_and(retryable) {
             return Ok(result);
         }
         // A peer may close an idle session without notice. Try a fresh
         // connection immediately, preserving the bounded foreground budget.
+    }
+    if token.warm_only {
+        return Ok(Err(ImapError::Timeout));
     }
     let max_attempts = if token.prefetch {
         1
