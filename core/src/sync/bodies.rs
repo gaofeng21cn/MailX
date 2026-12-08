@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -16,13 +16,17 @@ use uuid::Uuid;
 
 use crate::{
     AppError, ErrorCode,
-    accounts::{AccountService, sync_plan::PlanError},
+    accounts::{AccountService, backend::MailBackend, sync_plan::PlanError},
+    diagnostics::{
+        BodyFetchMode, BodyFetchOutcome, DiagnosticBackend, DiagnosticEvent, DiagnosticSink,
+    },
     imap::{self, ImapError},
     mail::{
         BodyFailureCode, BodyState, EmailDetail, EmailListQuery, FolderRole,
         render::{self, MAX_MESSAGE_BYTES, SANITIZER_VERSION},
     },
     storage::bodies::{BlobStore, BodyIdentity, CachedBody},
+    sync::diagnostics::account_alias,
 };
 
 type Outcome = Result<(), AppError>;
@@ -33,6 +37,7 @@ const PREFETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFETCH_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFETCH_NOTIFY_BATCH: usize = 4;
 const PREFETCH_SKIPPED_CAP: usize = 256;
+const MAX_BODY_FETCH_ATTEMPTS: u32 = 3;
 #[cfg(not(test))]
 const PREFETCH_PACE: Duration = Duration::from_millis(250);
 #[cfg(test)]
@@ -84,10 +89,82 @@ struct Flights {
 struct Shared {
     service: Weak<Mutex<AccountService>>,
     flights: Mutex<Flights>,
+    diagnostics: Option<DiagnosticSink>,
     #[cfg(test)]
     connector: Mutex<Option<TestConnector>>,
     #[cfg(test)]
     ews_fetcher: Mutex<Option<TestEwsFetcher>>,
+}
+
+#[derive(Clone, Copy)]
+struct BodyMetrics {
+    account: u64,
+    backend: DiagnosticBackend,
+    mode: BodyFetchMode,
+    started: Instant,
+    queue_wait: Duration,
+    connect: Duration,
+    transfer: Duration,
+    process: Duration,
+    bytes_received: u64,
+    session_reused: bool,
+    attempts: u32,
+}
+
+impl BodyMetrics {
+    fn new(
+        account_id: &str,
+        backend: DiagnosticBackend,
+        mode: BodyFetchMode,
+        started: Instant,
+    ) -> Self {
+        Self {
+            account: account_alias(account_id),
+            backend,
+            mode,
+            started,
+            queue_wait: Duration::ZERO,
+            connect: Duration::ZERO,
+            transfer: Duration::ZERO,
+            process: Duration::ZERO,
+            bytes_received: 0,
+            session_reused: false,
+            attempts: 0,
+        }
+    }
+
+    fn emit(&self, shared: &Shared, outcome: BodyFetchOutcome, failure: Option<BodyFailureCode>) {
+        let Some(sink) = &shared.diagnostics else {
+            return;
+        };
+        sink(DiagnosticEvent::BodyFetch {
+            account: self.account,
+            backend: self.backend,
+            mode: self.mode,
+            outcome,
+            elapsed_ms: elapsed_ms(self.started.elapsed()),
+            queue_wait_ms: elapsed_ms(self.queue_wait),
+            connect_ms: elapsed_ms(self.connect),
+            transfer_ms: elapsed_ms(self.transfer),
+            process_ms: elapsed_ms(self.process),
+            bytes_received: self.bytes_received,
+            session_reused: self.session_reused,
+            attempts: self.attempts,
+            failure,
+        });
+    }
+}
+
+fn elapsed_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn diagnostic_backend(service: &AccountService, account_id: &str) -> DiagnosticBackend {
+    match service.account_backend(account_id) {
+        Ok(MailBackend::Ews) => DiagnosticBackend::Exchange,
+        Ok(MailBackend::Pop3) => DiagnosticBackend::Pop3,
+        _ => DiagnosticBackend::Imap,
+    }
 }
 
 #[cfg(test)]
@@ -135,11 +212,19 @@ impl BodyManager {
         *self.shared.ews_fetcher.lock().unwrap() = Some(fetcher);
     }
 
-    pub(crate) fn new(service: &Arc<Mutex<AccountService>>, runtime: Handle) -> Self {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn clear_sessions_for_bench(&self) {}
+
+    pub(crate) fn new(
+        service: &Arc<Mutex<AccountService>>,
+        runtime: Handle,
+        diagnostics: Option<DiagnosticSink>,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 service: Arc::downgrade(service),
                 flights: Mutex::new(Flights::default()),
+                diagnostics,
                 #[cfg(test)]
                 connector: Mutex::new(None),
                 #[cfg(test)]
@@ -150,8 +235,9 @@ impl BodyManager {
     }
 
     pub(crate) async fn fetch(&self, id: String) -> Result<EmailDetail, AppError> {
+        let started = Instant::now();
         let (waiter, prefetched) = self
-            .register(id.clone(), ReadMode::Foreground)
+            .register(id.clone(), ReadMode::Foreground, started)
             .await?
             .ok_or_else(stale)?;
         match wait_for_body(waiter).await {
@@ -160,7 +246,7 @@ impl BodyManager {
                 // A speculative request has a smaller byte and time budget. The
                 // reader gets its normal download when that budget proved too small.
                 let (waiter, _) = self
-                    .register(id.clone(), ReadMode::Foreground)
+                    .register(id.clone(), ReadMode::Foreground, Instant::now())
                     .await?
                     .ok_or_else(stale)?;
                 match wait_for_body(waiter).await {
@@ -219,8 +305,9 @@ impl BodyManager {
     /// Protocol reads can rebuild an older sanitizer result but never start a
     /// missing message's network download merely because a URL was requested.
     pub(crate) async fn refresh(&self, id: String) -> Outcome {
+        let started = Instant::now();
         let (waiter, _) = self
-            .register(id, ReadMode::CachedOnly)
+            .register(id, ReadMode::CachedOnly, started)
             .await?
             .ok_or_else(stale)?;
         match wait_for_body(waiter).await {
@@ -234,11 +321,12 @@ impl BodyManager {
         &self,
         id: String,
         mode: ReadMode,
+        started: Instant,
     ) -> Result<Option<(Waiter, bool)>, AppError> {
         let shared = self.shared.clone();
         let runtime = self.runtime.clone();
         self.runtime
-            .spawn_blocking(move || register(shared, runtime, &id, mode))
+            .spawn_blocking(move || register(shared, runtime, &id, mode, started))
             .await
             .map_err(|_| internal())?
     }
@@ -383,7 +471,10 @@ impl BodyManager {
             if attempted_any && !PREFETCH_PACE.is_zero() {
                 tokio::time::sleep(PREFETCH_PACE).await;
             }
-            match self.register(id.clone(), ReadMode::Prefetch).await {
+            match self
+                .register(id.clone(), ReadMode::Prefetch, Instant::now())
+                .await
+            {
                 Ok(Some((waiter, _))) => {
                     attempted_any = true;
                     match wait_for_body(waiter).await {
@@ -510,10 +601,17 @@ fn register(
     runtime: Handle,
     id: &str,
     mode: ReadMode,
+    started: Instant,
 ) -> Result<Option<(Waiter, bool)>, AppError> {
     let service_arc = shared.service.upgrade().ok_or_else(internal)?;
     let mut service = crate::accounts::lock_service(&service_arc);
     let identity = service.body_identity(id)?;
+    let backend = diagnostic_backend(&service, &identity.account_id);
+    let diagnostic_mode = match mode {
+        ReadMode::Foreground => BodyFetchMode::Foreground,
+        ReadMode::CachedOnly => BodyFetchMode::Refresh,
+        ReadMode::Prefetch => BodyFetchMode::Prefetch,
+    };
     let mut flights = shared.flights.lock().map_err(|_| internal())?;
     let prefetch = mode == ReadMode::Prefetch;
     if prefetch {
@@ -573,6 +671,12 @@ fn register(
     {
         let (tx, rx) = watch::channel(Some(FlightOutcome::Ready));
         drop(tx);
+        if mode == ReadMode::Foreground {
+            let metrics = BodyMetrics::new(&identity.account_id, backend, diagnostic_mode, started);
+            drop(flights);
+            drop(service);
+            metrics.emit(&shared, BodyFetchOutcome::CacheHit, None);
+        }
         return Ok(Some((rx, false)));
     }
     if cached.is_none() && !service.body_can_fetch_remote(&identity)? {
@@ -581,6 +685,12 @@ fn register(
         // body downloads never trigger a network retry.
         let (tx, rx) = watch::channel(Some(FlightOutcome::Ready));
         drop(tx);
+        if mode == ReadMode::Foreground {
+            let metrics = BodyMetrics::new(&identity.account_id, backend, diagnostic_mode, started);
+            drop(flights);
+            drop(service);
+            metrics.emit(&shared, BodyFetchOutcome::Skipped, None);
+        }
         return if prefetch {
             Ok(None)
         } else {
@@ -624,12 +734,26 @@ fn register(
     let work_token = token.clone();
     let work_shared = shared.clone();
     let is_cached = cached.is_some();
+    let mut metrics = BodyMetrics::new(
+        &token.identity.account_id,
+        backend,
+        diagnostic_mode,
+        started,
+    );
     let job = runtime.spawn(async move {
         let completion = Completion {
             shared: work_shared.clone(),
             token: work_token.clone(),
         };
-        let outcome = match run(work_shared.clone(), work_token.clone(), gate, blobs, cached).await
+        let outcome = match run(
+            work_shared.clone(),
+            work_token.clone(),
+            gate,
+            blobs,
+            cached,
+            &mut metrics,
+        )
+        .await
         {
             FlightOutcome::Err(error)
                 if matches!(
@@ -762,20 +886,40 @@ async fn fail(shared: &Arc<Shared>, token: &Token, code: BodyFailureCode) -> Fli
     }
 }
 
+async fn fail_and_emit(
+    shared: &Arc<Shared>,
+    token: &Token,
+    code: BodyFailureCode,
+    metrics: &BodyMetrics,
+) -> FlightOutcome {
+    let result = fail(shared, token, code).await;
+    let outcome = if code == BodyFailureCode::Stale {
+        BodyFetchOutcome::Stale
+    } else {
+        BodyFetchOutcome::Failed
+    };
+    metrics.emit(shared, outcome, Some(code));
+    result
+}
+
 async fn run(
     shared: Arc<Shared>,
     token: Token,
     gate: Arc<Semaphore>,
     blobs: BlobStore,
     cached: Option<CachedBody>,
+    metrics: &mut BodyMetrics,
 ) -> FlightOutcome {
+    let queue_started = Instant::now();
     let Ok(_permit) = gate.acquire_owned().await else {
         return FlightOutcome::Err(internal());
     };
+    metrics.queue_wait = queue_started.elapsed();
     if let Err(error) = store(&shared, &token, |_, _| Ok(())).await {
         return FlightOutcome::Err(error);
     }
     if let Some(cached) = cached {
+        let process_started = Instant::now();
         let message_id = token.identity.message_id.clone();
         let authoritative = cached.authoritative;
         let Ok(updated) = tokio::task::spawn_blocking(move || {
@@ -801,18 +945,33 @@ async fn run(
         };
         let updated = match updated {
             Ok(updated) => updated,
-            Err(code) => return fail(&shared, &token, code).await,
+            Err(code) => {
+                metrics.process = process_started.elapsed();
+                return fail_and_emit(&shared, &token, code, metrics).await;
+            }
         };
-        return match store(&shared, &token, move |service, identity| {
+        let committed = store(&shared, &token, move |service, identity| {
             if service.body_commit(identity, &updated.0, &updated.1)? {
                 Ok(())
             } else {
                 Err(stale())
             }
         })
-        .await
-        {
-            Ok(()) => FlightOutcome::Ready,
+        .await;
+        metrics.process = process_started.elapsed();
+        return match committed {
+            Ok(()) => {
+                metrics.emit(&shared, BodyFetchOutcome::Rebuilt, None);
+                FlightOutcome::Ready
+            }
+            Err(error) if error.code == ErrorCode::NotFound => {
+                metrics.emit(
+                    &shared,
+                    BodyFetchOutcome::Stale,
+                    Some(BodyFailureCode::Stale),
+                );
+                FlightOutcome::Err(error)
+            }
             Err(error) => FlightOutcome::Err(error),
         };
     }
@@ -821,7 +980,7 @@ async fn run(
         .size
         .is_some_and(|size| size > MAX_MESSAGE_BYTES as u64)
     {
-        return fail(&shared, &token, BodyFailureCode::TooLarge).await;
+        return fail_and_emit(&shared, &token, BodyFailureCode::TooLarge, metrics).await;
     }
     let ews = match store(&shared, &token, |service, identity| {
         Ok(service.ews_read_plan(identity))
@@ -841,9 +1000,30 @@ async fn run(
             let timeouts = token
                 .prefetch
                 .then_some((PREFETCH_CONNECT_TIMEOUT, PREFETCH_FETCH_TIMEOUT));
-            fetch_ews(&shared, &plan, &item, limit, timeouts).await
+            let mut result = Err(ImapError::Protocol("body fetch did not run".into()));
+            let attempts = if token.prefetch {
+                1
+            } else {
+                MAX_BODY_FETCH_ATTEMPTS
+            };
+            for attempt in 1..=attempts {
+                metrics.attempts = attempt;
+                let transfer_started = Instant::now();
+                result = fetch_ews(&shared, &plan, &item, limit, timeouts).await;
+                metrics.transfer += transfer_started.elapsed();
+                if result.is_ok() || attempt == attempts || !result.as_ref().is_err_and(retryable) {
+                    break;
+                }
+                retry_pause(attempt).await;
+                if let Err(error) = store(&shared, &token, |_, _| Ok(())).await {
+                    return FlightOutcome::Err(error);
+                }
+            }
+            result
         }
-        Err(error) => return fail(&shared, &token, plan_failure(error)).await,
+        Err(error) => {
+            return fail_and_emit(&shared, &token, plan_failure(error), metrics).await;
+        }
         Ok(None) => {
             let plan = match store(&shared, &token, |service, identity| {
                 Ok(service.sync_plan(&identity.account_id))
@@ -855,51 +1035,93 @@ async fn run(
             };
             let plan = match plan {
                 Ok(plan) => plan,
-                Err(error) => return fail(&shared, &token, plan_failure(error)).await,
+                Err(error) => {
+                    return fail_and_emit(&shared, &token, plan_failure(error), metrics).await;
+                }
             };
+            metrics.attempts = 1;
             if token.prefetch {
+                let connect_started = Instant::now();
                 let connected =
                     tokio::time::timeout(PREFETCH_CONNECT_TIMEOUT, connect(&shared, &plan))
                         .await
                         .unwrap_or(Err(ImapError::Timeout));
+                metrics.connect = connect_started.elapsed();
                 match connected {
-                    Ok(mut session) => tokio::time::timeout(PREFETCH_FETCH_TIMEOUT, async {
-                        let mailbox = session.examine(&token.identity.remote_name).await?;
-                        if mailbox.uid_validity != token.identity.uid_validity {
-                            return Ok(None);
-                        }
-                        session
-                            .fetch_message_limited(
-                                token.identity.uid,
-                                token.identity.size,
-                                PREFETCH_MAX_BYTES,
-                            )
-                            .await
-                    })
-                    .await
-                    .unwrap_or(Err(ImapError::Timeout)),
+                    Ok(mut session) => {
+                        let transfer_started = Instant::now();
+                        let result = tokio::time::timeout(PREFETCH_FETCH_TIMEOUT, async {
+                            let mailbox = session.examine(&token.identity.remote_name).await?;
+                            if mailbox.uid_validity != token.identity.uid_validity {
+                                return Ok(None);
+                            }
+                            session
+                                .fetch_message_limited(
+                                    token.identity.uid,
+                                    token.identity.size,
+                                    PREFETCH_MAX_BYTES,
+                                )
+                                .await
+                        })
+                        .await
+                        .unwrap_or(Err(ImapError::Timeout));
+                        metrics.transfer = transfer_started.elapsed();
+                        result
+                    }
                     Err(error) => Err(error),
                 }
             } else {
-                async {
-                    let mut session = connect(&shared, &plan).await?;
-                    let mailbox = session.examine(&token.identity.remote_name).await?;
-                    if mailbox.uid_validity != token.identity.uid_validity {
-                        return Ok(None);
+                let mut fetched = Err(ImapError::Protocol("body fetch did not run".into()));
+                for attempt in 1..=MAX_BODY_FETCH_ATTEMPTS {
+                    metrics.attempts = attempt;
+                    let connect_started = Instant::now();
+                    let connect_result = async {
+                        let mut session = connect(&shared, &plan).await?;
+                        let mailbox = session.examine(&token.identity.remote_name).await?;
+                        Ok::<_, ImapError>((session, mailbox))
                     }
-                    session
-                        .fetch_message(token.identity.uid, token.identity.size)
-                        .await
+                    .await;
+                    metrics.connect += connect_started.elapsed();
+                    fetched = match connect_result {
+                        Err(error) => Err(error),
+                        Ok((_session, mailbox))
+                            if mailbox.uid_validity != token.identity.uid_validity =>
+                        {
+                            Ok(None)
+                        }
+                        Ok((session, _)) => {
+                            let transfer_started = Instant::now();
+                            let result = session
+                                .fetch_message(token.identity.uid, token.identity.size)
+                                .await;
+                            metrics.transfer += transfer_started.elapsed();
+                            result
+                        }
+                    };
+                    if fetched.is_ok()
+                        || attempt == MAX_BODY_FETCH_ATTEMPTS
+                        || !fetched.as_ref().is_err_and(retryable)
+                    {
+                        break;
+                    }
+                    retry_pause(attempt).await;
+                    if let Err(error) = store(&shared, &token, |_, _| Ok(())).await {
+                        return FlightOutcome::Err(error);
+                    }
                 }
-                .await
+                fetched
             }
         }
     };
     let raw = match fetched {
         Ok(Some(raw)) => raw,
-        Ok(None) => return fail(&shared, &token, BodyFailureCode::Stale).await,
-        Err(error) => return fail(&shared, &token, imap_failure(error)).await,
+        Ok(None) => return fail_and_emit(&shared, &token, BodyFailureCode::Stale, metrics).await,
+        Err(error) => {
+            return fail_and_emit(&shared, &token, imap_failure(error), metrics).await;
+        }
     };
+    metrics.bytes_received = raw.len() as u64;
+    let process_started = Instant::now();
     let message_id = token.identity.message_id.clone();
     let Ok(prepared) = tokio::task::spawn_blocking(move || {
         let rendered = render::render(&raw, &message_id).map_err(|error| match error {
@@ -923,10 +1145,26 @@ async fn run(
         })
         .await
         {
-            Ok(()) => FlightOutcome::Ready,
+            Ok(()) => {
+                metrics.process = process_started.elapsed();
+                metrics.emit(&shared, BodyFetchOutcome::Downloaded, None);
+                FlightOutcome::Ready
+            }
+            Err(error) if error.code == ErrorCode::NotFound => {
+                metrics.process = process_started.elapsed();
+                metrics.emit(
+                    &shared,
+                    BodyFetchOutcome::Stale,
+                    Some(BodyFailureCode::Stale),
+                );
+                FlightOutcome::Err(error)
+            }
             Err(error) => FlightOutcome::Err(error),
         },
-        Err(code) => fail(&shared, &token, code).await,
+        Err(code) => {
+            metrics.process = process_started.elapsed();
+            fail_and_emit(&shared, &token, code, metrics).await
+        }
     }
 }
 
@@ -956,6 +1194,22 @@ async fn fetch_ews(
     }
     let _ = shared;
     super::ews::fetch_mime_bounded(plan, item, limit, timeouts).await
+}
+
+fn retryable(error: &ImapError) -> bool {
+    match error {
+        ImapError::Timeout | ImapError::OAuthRejected | ImapError::Protocol(_) => true,
+        ImapError::Net(error) => !matches!(error, crate::net::NetError::Certificate(_)),
+        _ => false,
+    }
+}
+
+async fn retry_pause(attempt: u32) {
+    #[cfg(test)]
+    let base = [10, 25][attempt.saturating_sub(1) as usize];
+    #[cfg(not(test))]
+    let base = [80, 200][attempt.saturating_sub(1) as usize];
+    tokio::time::sleep(Duration::from_millis(base + u64::from(attempt * 3))).await;
 }
 
 async fn connect(
