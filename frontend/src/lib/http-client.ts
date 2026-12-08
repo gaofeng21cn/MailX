@@ -193,6 +193,10 @@ function transportError(message = '与服务器的网络连接中断，请稍后
   return { code: 'transport', message, field: null }
 }
 
+function unsupportedInWeb<T>(): Promise<T> {
+  return Promise.reject(new MailxClientError({ code: 'unsupported', message: '', field: null }))
+}
+
 function parseContentDispositionFilename(headerVal: string | null, fallback: string): string {
   if (!headerVal) return fallback
   const utf8Match = /filename\*=UTF-8''([^;\s]+)/i.exec(headerVal)
