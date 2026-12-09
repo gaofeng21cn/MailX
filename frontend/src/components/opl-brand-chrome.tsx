@@ -16,7 +16,7 @@ import {
 } from '@/lib/appearance'
 import { cn } from '@/lib/utils'
 
-export type OplSuiteAppId = 'cloud' | 'gateway' | 'remote' | 'mailx' | 'desk' | 'netfleet'
+export type OplSuiteAppId = 'cloud' | 'gateway' | 'link' | 'mailx' | 'desk' | 'netfleet'
 
 interface OplSuiteProduct {
   id: OplSuiteAppId
@@ -52,10 +52,10 @@ const OPL_SUITE_PRODUCTS: ReadonlyArray<OplSuiteProduct> = [
     ),
   },
   {
-    id: 'remote',
-    name: 'Remote',
-    desc: '远程驾驶舱',
-    subdomain: 'remote',
+    id: 'link',
+    name: 'Link',
+    desc: '跨设备工作台',
+    subdomain: 'link',
     glyph: (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         <rect width="14" height="8" x="5" y="2" rx="2" />
