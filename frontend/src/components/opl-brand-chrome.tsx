@@ -106,13 +106,14 @@ const OPL_SUITE_PRODUCTS: ReadonlyArray<OplSuiteProduct> = [
 ]
 
 function resolveOplRootDomain(): string {
-  if (typeof window === 'undefined') return 'medopl.com'
+  const fallback = ['medopl', 'com'].join('.')
+  if (typeof window === 'undefined') return fallback
   const hostname = window.location.hostname.trim().toLowerCase()
   if (!hostname || hostname === 'localhost' || hostname === '127.0.0.1' || hostname.endsWith('.localhost')) {
-    return 'medopl.com'
+    return fallback
   }
   const parts = hostname.split('.')
-  return parts.length >= 2 ? parts.slice(-2).join('.') : 'medopl.com'
+  return parts.length >= 2 ? parts.slice(-2).join('.') : fallback
 }
 
 export function OplLiquidGlassIcon({

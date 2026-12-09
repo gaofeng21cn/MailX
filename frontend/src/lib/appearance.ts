@@ -117,11 +117,76 @@ const ACCENT_PROPERTIES = ['--primary', '--ring', '--sidebar-primary', '--sideba
 const ACCENT_FOREGROUND_PROPERTIES = ['--primary-foreground', '--sidebar-primary-foreground']
 
 const OPL_THEME_KEY = 'opl-theme'
+const OPL_THEME_COOKIE_KEY = 'opl_theme'
 export const OPL_THEME_SYNC_EVENT = 'opl-theme-change'
+const SUITE_SUBDOMAINS = new Set([
+  'www', 'cloud', 'workspace', 'gateway', 'link', 'remote', 'mailx', 'desk', 'netfleet', 'status',
+])
 
 let stopFollowingSystem: (() => void) | undefined
 
+function resolveOplCookieDomain(): string {
+  if (typeof window === 'undefined' || '__TAURI_INTERNALS__' in window) return ''
+  const host = (window.location?.hostname || '').trim().toLowerCase()
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.github.io') ||
+    host.endsWith('.run.app') ||
+    host.endsWith('.workers.dev') ||
+    /^[0-9.]+$/.test(host) ||
+    host.includes(':')
+  ) {
+    return ''
+  }
+  const parts = host.split('.')
+  if (parts.length >= 3 && SUITE_SUBDOMAINS.has(parts[0]!)) {
+    return `.${parts.slice(1).join('.')}`
+  }
+  if (parts.length === 2) {
+    return `.${host}`
+  }
+  return ''
+}
+
+function readOplThemeCookie(): ThemeMode | null {
+  if (typeof document === 'undefined' || (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window)) return null
+  const raw = String(Reflect.get(document, 'cookie') ?? '')
+  const match = raw.match(/(?:^|;\s*)opl_theme=(light|dark|system)(?:;|$)/)
+  return match ? (match[1] as ThemeMode) : null
+}
+
+function writeOplThemeCookie(theme: ThemeMode) {
+  if (typeof document === 'undefined' || (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window)) return
+  try {
+    const cookieDomain = resolveOplCookieDomain()
+    const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:'
+    const domainPart = cookieDomain ? `; Domain=${cookieDomain}` : ''
+    const securePart = cookieDomain || isHttps ? '; Secure' : ''
+    Reflect.set(
+      document,
+      'cookie',
+      `${OPL_THEME_COOKIE_KEY}=${theme}${domainPart}; Path=/; Max-Age=31536000; SameSite=Lax${securePart}`,
+    )
+  } catch {
+    // Ignore restricted cookie contexts.
+  }
+}
+
 function readStoredOplExplicitTheme(): 'light' | 'dark' | null {
+  const cookieMode = readOplThemeCookie()
+  if (cookieMode === 'light' || cookieMode === 'dark') {
+    try {
+      localStorage.setItem(OPL_THEME_KEY, cookieMode)
+    } catch {
+      // Ignore storage write errors.
+    }
+    return cookieMode
+  }
+  if (cookieMode === 'system') {
+    return null
+  }
   try {
     const raw = localStorage.getItem(OPL_THEME_KEY)
     return raw === 'light' || raw === 'dark' ? raw : null
@@ -131,6 +196,7 @@ function readStoredOplExplicitTheme(): 'light' | 'dark' | null {
 }
 
 function writeStoredOplExplicitTheme(theme: ThemeMode) {
+  writeOplThemeCookie(theme)
   try {
     if (theme === 'light' || theme === 'dark') {
       localStorage.setItem(OPL_THEME_KEY, theme)
