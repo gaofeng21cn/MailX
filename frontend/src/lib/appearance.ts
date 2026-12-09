@@ -116,14 +116,67 @@ function hasDistinctSelectionTint(hex: string) {
 const ACCENT_PROPERTIES = ['--primary', '--ring', '--sidebar-primary', '--sidebar-ring']
 const ACCENT_FOREGROUND_PROPERTIES = ['--primary-foreground', '--sidebar-primary-foreground']
 
+const OPL_THEME_KEY = 'opl-theme'
+export const OPL_THEME_SYNC_EVENT = 'opl-theme-change'
+
 let stopFollowingSystem: (() => void) | undefined
+
+function readStoredOplExplicitTheme(): 'light' | 'dark' | null {
+  try {
+    const raw = localStorage.getItem(OPL_THEME_KEY)
+    return raw === 'light' || raw === 'dark' ? raw : null
+  } catch {
+    return null
+  }
+}
+
+function writeStoredOplExplicitTheme(theme: ThemeMode) {
+  try {
+    if (theme === 'light' || theme === 'dark') {
+      localStorage.setItem(OPL_THEME_KEY, theme)
+    } else {
+      localStorage.removeItem(OPL_THEME_KEY)
+    }
+  } catch {
+    // Ignore storage write errors.
+  }
+}
+
+export function readEffectiveOplTheme(): 'light' | 'dark' {
+  const stored = readStoredOplExplicitTheme()
+  if (stored) return stored
+  const cached = cachedAppearance().theme
+  if (cached === 'light' || cached === 'dark') return cached
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
+
+export function toggleStandaloneOplTheme(): 'light' | 'dark' {
+  const current = readEffectiveOplTheme()
+  const next: 'light' | 'dark' = current === 'dark' ? 'light' : 'dark'
+  const systemPrefers: 'light' | 'dark' = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+  const nextMode: ThemeMode = next === systemPrefers ? 'system' : next
+  const nextAppearance = { ...cachedAppearance(), theme: nextMode }
+  cacheAppearance(nextAppearance)
+  applyAppearance(nextAppearance)
+  window.dispatchEvent(new Event(OPL_THEME_SYNC_EVENT))
+  return next
+}
 
 function applyTheme(theme: ThemeMode) {
   stopFollowingSystem?.()
   stopFollowingSystem = undefined
+  writeStoredOplExplicitTheme(theme)
   const query = window.matchMedia('(prefers-color-scheme: dark)')
-  const update = () =>
-    document.documentElement.classList.toggle('dark', theme === 'dark' || (theme === 'system' && query.matches))
+  const update = () => {
+    const isDark = theme === 'dark' || (theme === 'system' && query.matches)
+    document.documentElement.classList.toggle('dark', isDark)
+    document.documentElement.dataset.theme = isDark ? 'dark' : 'light'
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
+    if (meta) {
+      meta.content = theme === 'system' ? 'light dark' : theme
+    }
+    window.dispatchEvent(new Event(OPL_THEME_SYNC_EVENT))
+  }
   // The window material follows the window's own appearance, which has to match the page.
   syncWindowTheme(theme)
   update()
@@ -174,8 +227,12 @@ const WEEK_STARTS: readonly string[] = ['monday', 'tuesday', 'wednesday', 'thurs
  * first frame render with the last known appearance before IPC answers.
  */
 export function cachedAppearance(): AppearanceSettings {
+  const raw = localStorage.getItem(CACHE_KEY)
+  if (raw === null) {
+    return { ...DEFAULT_APPEARANCE, theme: legacyTheme() ?? 'system' }
+  }
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(CACHE_KEY) ?? 'null')
+    const value: unknown = JSON.parse(raw)
     if (value && typeof value === 'object') {
       const cached = value as Record<string, unknown>
       return {
@@ -199,7 +256,7 @@ export function cachedAppearance(): AppearanceSettings {
   } catch {
     // A corrupt cache only costs the first frame; the core answer replaces it.
   }
-  return { ...DEFAULT_APPEARANCE, theme: legacyTheme() ?? 'system' }
+  return { ...DEFAULT_APPEARANCE }
 }
 
 export function cacheAppearance(appearance: AppearanceSettings) {
@@ -208,7 +265,8 @@ export function cacheAppearance(appearance: AppearanceSettings) {
 
 export function legacyTheme(): ThemeMode | null {
   const value = localStorage.getItem(LEGACY_THEME_KEY)
-  return value === 'light' || value === 'dark' ? value : null
+  if (value === 'light' || value === 'dark') return value
+  return readStoredOplExplicitTheme()
 }
 
 export function clearLegacyTheme() {
