@@ -99,6 +99,12 @@ function WebResyncInvalidation() {
 }
 
 function App() {
+  useEffect(() => {
+    if (host === 'browser') {
+      document.title = 'MailX · One Person Lab'
+    }
+  }, [])
+
   if (transport === 'http') {
     // Everything cached in this tab belongs to one session. Clearing it on both
     // explicit logout and an expired session keeps a later login from seeing the
@@ -184,7 +190,7 @@ function AuthenticatedWorkbench({
           {/* One provider for the whole window: after the first tooltip, neighbours open without the delay. */}
           <TooltipProvider>
             <div className="app-canvas flex h-svh flex-col overflow-hidden bg-sidebar text-foreground">
-              <TitleBar host={windowHost} />
+              <TitleBar host={windowHost} webBrandChrome={!windowHost} />
               {/* Encloses the gate too: Settings → About reads the update state. */}
               <UpdaterProvider client={client}>
                 <UpdaterTitleBar

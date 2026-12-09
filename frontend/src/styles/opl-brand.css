@@ -1,0 +1,366 @@
+/* Unified One Person Lab Brand Lockup & 9-Dot App Switcher for MailX Web */
+
+.opl-public-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  flex-shrink: 0;
+  height: 50px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in oklab, var(--card) 88%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  display: flex;
+  align-items: center;
+}
+
+.opl-public-header-inner {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.opl-titlebar-brand {
+  padding-inline-start: 8px;
+  padding-inline-end: 2px;
+}
+
+[data-slot="title-bar"][data-opl-web-brand="true"] {
+  --search-gutter: 18rem;
+}
+
+@media (max-width: 960px) {
+  .opl-titlebar-wordmark {
+    display: none !important;
+  }
+  [data-slot="title-bar"][data-opl-web-brand="true"] {
+    --search-gutter: 9.5rem;
+  }
+}
+
+@media (max-width: 640px) {
+  [data-slot="title-bar"][data-opl-web-brand="true"] {
+    --search-gutter: 6.5rem;
+  }
+}
+
+.opl-brand-anchor {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.opl-brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 5px 3px 3px;
+  border-radius: 7px;
+  color: var(--foreground);
+  text-decoration: none;
+  min-width: 0;
+}
+
+.opl-brand-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 6.5px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.opl-brand-icon-sm {
+  width: 22px;
+  height: 22px;
+  border-radius: 5.5px;
+}
+
+.opl-auth-hero-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+}
+
+.opl-consent-badge-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 4.5px;
+}
+
+.opl-brand-icon--dark {
+  display: none;
+}
+
+.dark .opl-brand-icon--light,
+html[data-theme="dark"] .opl-brand-icon--light {
+  display: none;
+}
+
+.dark .opl-brand-icon--dark,
+html[data-theme="dark"] .opl-brand-icon--dark {
+  display: block;
+}
+
+.opl-brand-wordmark {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+  line-height: 1.2;
+}
+
+.opl-brand-parent {
+  font-size: 0.875rem;
+  font-weight: 650;
+  letter-spacing: -0.018em;
+  color: var(--foreground);
+}
+
+.opl-brand-sep {
+  font-size: 0.8125rem;
+  font-weight: 400;
+  color: var(--muted-foreground);
+  opacity: 0.72;
+  user-select: none;
+}
+
+.opl-brand-product {
+  font-size: 0.875rem;
+  font-weight: 560;
+  letter-spacing: -0.012em;
+  color: color-mix(in oklab, var(--foreground) 76%, var(--muted-foreground));
+}
+
+.opl-switcher {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.opl-switcher__btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted-foreground);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.opl-public-header .opl-switcher__btn {
+  width: 32px;
+  height: 32px;
+}
+
+.opl-switcher__btn:hover,
+.opl-switcher__btn[aria-expanded="true"] {
+  background: color-mix(in oklab, var(--foreground) 7%, transparent);
+  border-color: var(--border);
+  color: var(--foreground);
+}
+
+.opl-switcher__btn:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.opl-switcher__panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 120;
+  width: min(312px, calc(100vw - 28px));
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 18px 42px -8px rgba(0, 0, 0, 0.22), 0 4px 12px -2px rgba(0, 0, 0, 0.08);
+  padding: 10px;
+  display: grid;
+  gap: 8px;
+}
+
+.dark .opl-switcher__panel {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 22px 48px -8px rgba(0, 0, 0, 0.68);
+}
+
+.opl-switcher__caption {
+  padding: 2px 6px 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted-foreground);
+}
+
+.opl-switcher__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.opl-switcher__item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  color: var(--popover-foreground);
+  text-decoration: none;
+  min-width: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.opl-switcher__item:hover {
+  background: var(--accent);
+}
+
+.opl-switcher__item.is-current {
+  background: color-mix(in oklab, var(--mail-selection-accent) 14%, var(--popover));
+  border-color: color-mix(in oklab, var(--mail-selection-accent) 36%, var(--border));
+}
+
+.opl-switcher__glyph {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.opl-switcher__item.is-current .opl-switcher__glyph {
+  background: var(--popover);
+  border-color: color-mix(in oklab, var(--mail-selection-accent) 42%, var(--border));
+  color: var(--mail-selection-accent);
+}
+
+.opl-switcher__copy {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+
+.opl-switcher__name {
+  font-size: 0.84rem;
+  font-weight: 640;
+  letter-spacing: -0.01em;
+  color: var(--popover-foreground);
+  line-height: 1.25;
+}
+
+.opl-switcher__item.is-current .opl-switcher__name {
+  color: var(--mail-selection-accent);
+}
+
+.opl-switcher__desc {
+  font-size: 0.72rem;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.25;
+}
+
+.opl-switcher__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding: 7px 6px 2px;
+  font-size: 0.75rem;
+}
+
+.opl-switcher__foot-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  color: var(--muted-foreground);
+  text-decoration: none;
+  font-weight: 540;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.opl-switcher__foot-link:hover {
+  background: var(--accent);
+  color: var(--popover-foreground);
+}
+
+.opl-switcher__status-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: #22c55e;
+  flex-shrink: 0;
+}
+
+.opl-theme-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--muted-foreground);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.opl-theme-btn:hover {
+  background: var(--accent);
+  color: var(--foreground);
+}
+
+.opl-theme-btn:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+@media (max-width: 520px) {
+  .opl-public-header-inner {
+    padding: 0 14px;
+  }
+  .opl-brand-anchor {
+    gap: 3px;
+  }
+  .opl-brand-lockup {
+    gap: 6px;
+    padding: 3px;
+  }
+  .opl-brand-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+  }
+  .opl-brand-wordmark {
+    gap: 5px;
+  }
+  .opl-brand-parent,
+  .opl-brand-product {
+    font-size: 0.8125rem;
+  }
+}
