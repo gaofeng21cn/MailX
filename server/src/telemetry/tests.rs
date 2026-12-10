@@ -115,18 +115,27 @@ async fn authenticated_web_and_mcp_report_oidc_activity_to_loopback() {
     let dir = tempfile::tempdir().unwrap();
     let state = app_state(dir.path(), &target);
     let app = crate::api::router(Arc::clone(&state));
-    let local_setup = std::fs::read_to_string(state.auth.setup_token_path()).unwrap();
+    let local_setup = std::fs::read_to_string(state.setup_token_path()).unwrap();
     let (local, ..) = state
-        .auth
-        .setup_local_admin(
-            &local_setup,
-            "local@example.test",
-            "Test",
-            "test-only password",
-            "MailX",
-        )
+        .run_auth(move |auth| {
+            auth.setup_local_admin(
+                &local_setup,
+                "local@example.test",
+                "Test",
+                "test-only password",
+                "MailX",
+            )
+        })
+        .await
         .unwrap();
-    assert!(state.auth.oidc_actor_id_for_user(&local.user.id).is_none());
+    let local_uid = local.user.id.clone();
+    assert!(
+        state
+            .run_auth(move |auth| Ok(auth.oidc_actor_id_for_user(&local_uid)))
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         get_session(&app, &local.cookie_value).await.status(),
         StatusCode::OK
@@ -137,8 +146,10 @@ async fn authenticated_web_and_mcp_report_oidc_activity_to_loopback() {
     );
 
     let web_user = state
-        .auth
-        .login_or_provision_oidc("https://idp.example|42", "", "Test", "user", None)
+        .run_auth(|auth| {
+            auth.login_or_provision_oidc("https://idp.example|42", "", "Test", "user", None)
+        })
+        .await
         .unwrap();
     assert_eq!(
         get_session(&app, &web_user.cookie_value).await.status(),
@@ -146,14 +157,15 @@ async fn authenticated_web_and_mcp_report_oidc_activity_to_loopback() {
     );
 
     let mcp_user = state
-        .auth
-        .resolve_or_provision_oidc_user("43", "", "Test", "user", false)
+        .run_auth(|auth| auth.resolve_or_provision_oidc_user("43", "", "Test", "user", false))
+        .await
         .unwrap();
     let runtime = state.tenants.get_or_open(&mcp_user).await.unwrap();
     runtime.settings.set_mcp_enabled(true).unwrap();
+    let token_uid = mcp_user.clone();
     let token = state
-        .auth
-        .create_mcp_token(&mcp_user, "test-client", None)
+        .run_auth(move |auth| auth.create_mcp_token(&token_uid, "test-client", None))
+        .await
         .unwrap();
     let response = app
         .oneshot(
@@ -235,8 +247,8 @@ async fn flush_failures_leave_authenticated_web_requests_operational() {
     let state = app_state(dir.path(), &url);
     let app = crate::api::router(Arc::clone(&state));
     let user = state
-        .auth
-        .login_or_provision_oidc("42", "", "Test", "user", None)
+        .run_auth(|auth| auth.login_or_provision_oidc("42", "", "Test", "user", None))
+        .await
         .unwrap();
     let reporter = state.telemetry.as_ref().unwrap();
 

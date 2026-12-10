@@ -25,6 +25,7 @@ import type {
   EmailSummary,
   Folder,
   MailAddress,
+  MailTag,
   AttachmentDisplay,
   ThreadOrder,
   WeekStartsOn,
@@ -54,6 +55,7 @@ import { ActionItemsBar, ActionItemsPromptBanner } from './action-items/action-i
 import { useEmailActionItems, type EmailActionItemsState } from './action-items/use-email-action-items'
 import { AttachmentList } from './attachment-list'
 import { BodyDocument, BodySkeleton } from './body-document'
+import { ReaderTagChips } from './tag-badge'
 import type { BodyDownloadQueue } from './body-download-queue'
 import {
   MAX_EXPANDED_CARDS,
@@ -67,6 +69,7 @@ import {
 } from './conversation-state'
 import { RemoveLocalCopyDialog } from './email-view'
 import { AddressBoundary, AddressChip, AddressListRow, type AddressActions } from './address-popover'
+import { UnsubscribeButton } from './unsubscribe-button'
 import { BlockedBannerSlot, PriorityMarkerSlot } from './blocked-sender-banner'
 import { isSenderBlockedSafe } from './use-sender-rules'
 import { ReceivedAs } from './received-as'
@@ -183,6 +186,12 @@ export type ConversationViewProps = {
   onOpenAiSettings?: () => void
   addressActions?: AddressActions
   onMailto?: (mailtoUrl: string, accountId: string) => void
+  tags?: MailTag[]
+  tagsById?: ReadonlyMap<string, MailTag>
+  tagBusy?: boolean
+  onToggleTag?: (email: EmailSummary, tagId: string, attach: boolean) => Promise<void>
+  onCreateAndApplyTag?: (email: EmailSummary, name: string, color: string) => Promise<void>
+  onSelectTag?: (tagId: string) => void
 }
 
 export function ConversationView({
@@ -225,6 +234,12 @@ export function ConversationView({
   onOpenAiSettings,
   addressActions,
   onMailto,
+  tags,
+  tagsById,
+  tagBusy,
+  onToggleTag,
+  onCreateAndApplyTag,
+  onSelectTag,
 }: ConversationViewProps) {
   useTranslation()
   useCloseOnEscape(!hidden, onClose)
@@ -578,6 +593,10 @@ export function ConversationView({
         onUnsnooze={activeSummary?.snoozedUntil ? onUnsnooze : undefined}
         weekStartsOn={weekStartsOn}
         moving={moving}
+        tags={tags}
+        tagBusy={tagBusy}
+        onToggleTag={onToggleTag}
+        onCreateAndApplyTag={onCreateAndApplyTag}
         translation={translation}
         aiSummary={aiSummary}
         actionItems={actionItems}
@@ -710,6 +729,10 @@ export function ConversationView({
                   onOpenAiSettings={onOpenAiSettings}
                   addressActions={addressActions}
                   onMailto={onMailto}
+                  tagsById={tagsById}
+                  tagBusy={tagBusy}
+                  onToggleTag={onToggleTag}
+                  onSelectTag={onSelectTag}
                   onActivate={() => onActivate(message)}
                   onCollapse={() => collapseCard(message)}
                   onFlag={onFlag}
@@ -849,6 +872,10 @@ function ExpandedCard({
   registerElement,
   addressActions,
   onMailto,
+  tagsById,
+  tagBusy,
+  onToggleTag,
+  onSelectTag,
 }: {
   message: EmailSummary
   mine: boolean
@@ -882,6 +909,10 @@ function ExpandedCard({
   registerElement: (el: HTMLElement | null) => void
   addressActions?: AddressActions
   onMailto?: (mailtoUrl: string, accountId: string) => void
+  tagsById?: ReadonlyMap<string, MailTag>
+  tagBusy?: boolean
+  onToggleTag?: (email: EmailSummary, tagId: string, attach: boolean) => Promise<void>
+  onSelectTag?: (tagId: string) => void
 }) {
   useTranslation()
   const report = reportFailureTo(client)
@@ -1029,6 +1060,7 @@ function ExpandedCard({
         data-card-header="true"
         className="flex items-center gap-3 px-4 pt-3 pb-2"
         onClick={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return
           if ((event.target as HTMLElement | null)?.closest('button, a, [role="menu"]')) return
           if (window.getSelection()?.toString()) return
           if (!isActive) onActivate()
@@ -1058,6 +1090,19 @@ function ExpandedCard({
               </AddressBoundary>
             </div>
             {!mine && <PriorityMarkerSlot summary={summary} actions={addressActions} report={report} className="self-center" />}
+            {!mine && !localOnly && (
+              <FailureBoundary area="readingPane" onFailure={report} resetKey={summary.id}>
+                <UnsubscribeButton
+                  client={client}
+                  accountId={summary.accountId}
+                  unsubscribe={email?.unsubscribe}
+                  localOnly={localOnly}
+                  isOwnSender={Boolean(addressActions?.isOwnAddress?.(summary.from.address.trim().toLowerCase()))}
+                  onMailto={onMailto}
+                  className="self-center"
+                />
+              </FailureBoundary>
+            )}
             {localOnly && <LocalOnlyMarker />}
             {recipients && (
               <button
@@ -1163,6 +1208,19 @@ function ExpandedCard({
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
+      </div>
+
+      {/* Card tag chips (0 height when untagged) */}
+      <div className="px-4 pb-1 pl-[52px] empty:hidden">
+        <FailureBoundary area="readingPane" onFailure={report} resetKey={summary.id}>
+          <ReaderTagChips
+            tagIds={summary.tagIds}
+            tagsById={tagsById}
+            busy={tagBusy}
+            onSelectTag={onSelectTag}
+            onRemoveTag={onToggleTag ? (tagId) => { void onToggleTag(summary, tagId, false) } : undefined}
+          />
+        </FailureBoundary>
       </div>
 
       {/* Expandable full sender + recipient details (To / Cc / Reply-To) */}
@@ -1357,6 +1415,7 @@ function CardBodyContent({
         <BodyDocument
           client={client}
           emailId={summary.id}
+          senderAddress={summary.from.address}
           hasRemoteImages={body.remoteImagesBlocked > 0}
           forceBlockRemoteImages={forceBlockRemoteImages}
           autoHeight

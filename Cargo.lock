@@ -3552,7 +3552,7 @@ dependencies = [
 
 [[package]]
 name = "mailx-core"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "ammonia",
  "async-imap",
@@ -3604,7 +3604,7 @@ dependencies = [
 
 [[package]]
 name = "mailx-desktop"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3619,6 +3619,7 @@ dependencies = [
  "libappindicator-sys",
  "mac-notification-sys",
  "mailx-core",
+ "mailx-host-rpc",
  "mailx-mcp-server",
  "nondestructive",
  "objc2",
@@ -3654,8 +3655,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mailx-host-rpc"
+version = "0.8.0"
+dependencies = [
+ "mailx-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "mailx-mcp-bridge"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "mailx-core",
  "mailx-mcp-server",
@@ -3667,7 +3679,7 @@ dependencies = [
 
 [[package]]
 name = "mailx-mcp-server"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "getrandom 0.3.4",
  "mailx-core",
@@ -3683,9 +3695,10 @@ dependencies = [
 
 [[package]]
 name = "mailx-mobile-ffi"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "mailx-core",
+ "mailx-host-rpc",
  "percent-encoding",
  "rcgen",
  "serde",
@@ -3698,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "mailx-server"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "argon2",
  "axum",
@@ -3717,6 +3730,8 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "mailx-core",
+ "mailx-host-rpc",
+ "mailx-mcp-server",
  "percent-encoding",
  "ring",
  "rmcp",

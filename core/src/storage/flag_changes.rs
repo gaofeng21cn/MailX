@@ -8,7 +8,10 @@ use rusqlite::{OptionalExtension, Transaction, params, params_from_iter, types::
 
 use super::Storage;
 use super::archives::ArchiveEffects;
-use super::messages::{archived_sql, blocked_sql, snoozed_sql};
+use super::messages::{
+    archived_sql, blocked_sql, effective_category_sql, in_main_list_sql, snoozed_sql,
+    verification_code_cutoff,
+};
 use crate::mail::{FolderRole, MarkReadScope};
 use crate::{AppError, ErrorCode};
 
@@ -610,6 +613,80 @@ impl Storage {
                 );
                 let mut stmt = tx.prepare(&sql)?;
                 stmt.query_map([role.as_db_str()], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            MarkReadScope::InboxCategory {
+                category,
+                account_id,
+                focused_only,
+            } => {
+                let mut values: Vec<Value> = vec![category.as_db_str().to_owned().into()];
+                let mut extra = String::new();
+                if let Some(aid) = account_id {
+                    let exists: bool = tx
+                        .prepare_cached("SELECT EXISTS (SELECT 1 FROM accounts WHERE id = ?1)")?
+                        .query_row([aid], |r| r.get(0))?;
+                    if !exists {
+                        return Err(AppError::new(ErrorCode::NotFound));
+                    }
+                    extra.push_str(" AND m.account_id = ?");
+                    values.push(aid.clone().into());
+                }
+                if *focused_only {
+                    extra.push_str(&format!(" AND NOT {}", in_main_list_sql!()));
+                    values.push(verification_code_cutoff().into());
+                }
+                let sql = format!(
+                    "SELECT m.id
+                     FROM messages m
+                     JOIN accounts a ON a.id = m.account_id AND a.mailbox_source_id = m.mailbox_source_id
+                     JOIN folders f ON f.id = COALESCE((SELECT v.target_folder_id FROM message_moves v WHERE v.message_id = m.id), m.folder_id)
+                          AND f.account_id = m.account_id AND f.mailbox_source_id = m.mailbox_source_id
+                     WHERE m.remote_state = 'present' AND m.is_read = 0
+                       AND f.selectable = 1 AND f.origin = 'remote' AND f.role = 'inbox'
+                       AND NOT EXISTS (SELECT 1 FROM message_deletions d WHERE d.message_id = m.id)
+                       AND NOT {}
+                       AND NOT {}
+                       AND NOT {}
+                       AND {} = ?{extra}",
+                    archived_sql!(),
+                    snoozed_sql!(),
+                    blocked_sql!(),
+                    effective_category_sql!(),
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                stmt.query_map(params_from_iter(values), |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            MarkReadScope::Tag { tag_id } => {
+                let tag_id = super::tags::parse_canonical_uuid(tag_id, "tagId")?;
+                let exists: bool = tx
+                    .prepare_cached("SELECT EXISTS (SELECT 1 FROM mail_tags WHERE id = ?1)")?
+                    .query_row([&tag_id], |r| r.get(0))?;
+                if !exists {
+                    return Err(AppError::new(ErrorCode::NotFound));
+                }
+                let sql = format!(
+                    "SELECT m.id
+                     FROM messages m
+                     JOIN accounts a ON a.id = m.account_id AND a.mailbox_source_id = m.mailbox_source_id
+                     JOIN folders f ON f.id = COALESCE((SELECT v.target_folder_id FROM message_moves v WHERE v.message_id = m.id), m.folder_id)
+                          AND f.account_id = m.account_id AND f.mailbox_source_id = m.mailbox_source_id
+                     WHERE m.remote_state = 'present' AND m.is_read = 0
+                       AND f.selectable = 1 AND f.role NOT IN ('junk', 'trash')
+                       AND NOT EXISTS (SELECT 1 FROM message_deletions d WHERE d.message_id = m.id)
+                       AND NOT {}
+                       AND EXISTS (
+                         SELECT 1 FROM message_tags mt
+                         WHERE mt.account_id = m.account_id
+                           AND mt.mailbox_source_id = m.mailbox_source_id
+                           AND mt.archive_key = CASE WHEN COALESCE(m.message_id_header, '') <> '' THEN 'm:' || m.message_id_header ELSE 'i:' || m.id END
+                           AND mt.tag_id = ?1
+                       )",
+                    blocked_sql!()
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                stmt.query_map([&tag_id], |r| r.get(0))?
                     .collect::<Result<Vec<_>, _>>()?
             }
         };

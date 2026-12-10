@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react'
 import { act, cleanup, render, screen, waitFor, within } from '@/test/render'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Account, AccountSyncState, CodeCandidate, EmailPage, EmailSummary, Folder, MailOverview, OutboxItem, OverviewActivity, OverviewCode, VerificationCodeStatus } from '@/generated/accounts'
 import { exampleAccount, exampleSyncState, testClient } from '@/features/accounts/test-fixtures'
 import { Toaster } from '@/components/ui/toast'
@@ -10,7 +10,7 @@ import type { MailxClient } from '@/lib/mailx-client'
 import { useVerificationCodes, type VerificationTarget } from '@/features/mail/use-verification-codes'
 import { daySegment, localDay } from './greeting'
 import { ENTRANCE_KEY, LAST_VISIT_KEY } from './visit'
-import { NOW_AMBIENT_KEY, NOW_AMBIENT_SCENE_KEY } from './ambient-preference'
+import { NOW_AMBIENT_KEY, NOW_AMBIENT_SCENE_KEY } from './ambient/preference'
 import { ATTACHMENTS_OPEN_KEY } from './modules/attachments-view'
 import { dayStarts } from './activity'
 import { NowPage, type NowPageProps } from './now-page'
@@ -652,6 +652,7 @@ describe('Now page', () => {
 
   it('plays a lighter entrance on a later visit the same day: a short rise, no count-up, quick bars', async () => {
     localStorage.setItem(ENTRANCE_KEY, localDay(new Date()))
+    localStorage.setItem(LAST_VISIT_KEY, new Date().toISOString())
     const raf = vi.spyOn(window, 'requestAnimationFrame')
     setup({ overview: { ...empty, newMail: { total: 12, accounts: [], latest: [], senders: [] }, starredUnread: 2, activity: activityOf() } })
     const section = await screen.findByRole('region', { name: '收件箱' })
@@ -720,6 +721,8 @@ describe('Now page', () => {
   })
 
   describe('modules', () => {
+    beforeEach(() => localStorage.setItem(LAST_VISIT_KEY, new Date().toISOString()))
+
     /** Names of the module regions, top to bottom. */
     const regions = () => [...document.querySelectorAll('[data-slot="now-content"] > section')].map((section) => section.getAttribute('aria-label') ?? section.querySelector('h2')?.textContent)
     const everything = {
@@ -842,6 +845,22 @@ describe('Now page', () => {
       expect(document.querySelector('[data-slot="now-ambient-svg"]')).toHaveAttribute('data-scene', 'orbit')
     })
 
+    it('renders the dedicated solar-term doodle illustration in seasonal mode on Dahan', async () => {
+      vi.useFakeTimers({ now: new Date(2026, 0, 20, 10, 0, 0), toFake: ['Date'] })
+      try {
+        localStorage.setItem(NOW_AMBIENT_SCENE_KEY, 'seasonal')
+        setup()
+        await loaded()
+        const ambient = document.querySelector('[data-slot="now-ambient"]')
+        const svg = document.querySelector('[data-slot="now-ambient-svg"]')
+        expect(ambient).toHaveAttribute('data-scene', 'seasonal')
+        expect(ambient).toHaveAttribute('data-occasion', 'solarTerm:dahan')
+        expect(svg).toHaveAttribute('data-motif', 'plumSnow')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
     it('runs mark-read, star and archive inline on unread rows without opening the message', async () => {
       const target = email('q1', { subject: '审批通知' })
       const { client, onOpenEmail } = setup({ unread: [target], props: { folders: [inbox(1)] } })
@@ -864,6 +883,28 @@ describe('Now page', () => {
       const section = await screen.findByRole('region', { name: '收件箱' })
       await userEvent.click(within(section).getByRole('button', { name: '个人邮箱 收件箱，2 封未读' }))
       expect(onSelectMailbox).toHaveBeenCalledWith({ kind: 'folder', folder: folder2 })
+    })
+
+    it('renders focusedUnread rows and clickable category unread pills on Now when Focused Inbox is on', async () => {
+      const onOpenCategory = vi.fn()
+      const focusedMail = email('f1', { subject: '重要项目讨论' })
+      setup({
+        overview: {
+          ...empty,
+          focusedUnread: [focusedMail],
+          categoryUnread: { notifications: 3, newsletters: 2 },
+        },
+        unread: [email('other', { subject: '折进订阅的周刊' })],
+        props: { folders: [inbox(6)], onOpenCategory },
+      })
+      const section = await screen.findByRole('region', { name: '收件箱' })
+      expect(within(section).getByText('重要项目讨论')).toBeInTheDocument()
+      expect(within(section).queryByText('折进订阅的周刊')).not.toBeInTheDocument()
+
+      await userEvent.click(within(section).getByRole('button', { name: '通知，3 封未读' }))
+      expect(onOpenCategory).toHaveBeenCalledWith('notifications')
+      await userEvent.click(within(section).getByRole('button', { name: '订阅，2 封未读' }))
+      expect(onOpenCategory).toHaveBeenCalledWith('newsletters')
     })
   })
 })

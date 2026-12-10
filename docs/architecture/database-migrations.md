@@ -230,6 +230,18 @@ frontend/src/features/startup/
 
 `0061_sender_rules.sql` 新建 `sender_rules(address, is_priority, is_blocked, updated_at)` STRICT 表（主键为按 ASCII 小写规范化的精确邮箱地址 `address`）与两个部分索引 `idx_sender_rules_priority`、`idx_sender_rules_blocked`。表级 `CHECK` 约束保证 `is_priority` 与 `is_blocked` 均只取 `0 / 1` 且不能同时为 `1`（互斥）。当某地址的两项标记均关闭时删除对应行。规则跨账号生效且仅影响本机阅读、未读角标、通知与检索行为，不改服务器文件夹或邮件状态，也不改动已有表与数据；旧版应用按前向迁移规则拒绝打开更高版本数据库。
 
+### 本地智能邮件分类与发件人主列表选项
+
+`0062_mail_categories.sql` 为 `sender_rules` 增加可空的 `category_override`（`personal` / `notifications` / `newsletters`）与默认 0 的 `show_in_main_list`，并建立覆盖两者的部分索引 `sender_rules_categories`；同时为 `messages` 增加默认 `'personal'` 的 `detected_category`、默认 0 的 `is_code_candidate` 及按账号/文件夹/分类排序的索引 `messages_detected_category`。迁移会直接在 SQLite 内对既有已缓存邮件主题与发件人模式回填 `is_code_candidate` 与 `detected_category`，无需联网重抓邮件头；旧版应用按前向迁移规则拒绝打开更高版本数据库。
+
+### 本地邮件标签（仅本机）
+
+`0063_mail_tags.sql` 新建 `mail_tags(id, name, color, sort_order, created_at, updated_at)` 与 `message_tags(account_id, mailbox_source_id, archive_key, tag_id, created_at)`（`WITHOUT ROWID`）两张 STRICT 表，以及 `mail_tags_order`、`message_tags_by_tag` 两个索引。标签名称唯一性在核心事务中按 Unicode 小写不区分大小写校验，颜色限定 `#rrggbb`；删除标签或移除账号时通过外键 `ON DELETE CASCADE` 自动清理关联行，绝不删除邮件。绑定键 `(account_id, mailbox_source_id, archive_key)` 与 `message_archives` / `message_snoozes` 保持一致（有 `Message-ID` 时使用 `m:<message_id_header>`，无头普通邮件使用 `i:<message_id>`，无头本机已发送副本使用 `o:<outbox_id>`），使标签跨文件夹移动、本机归档、`UIDVALIDITY` 重置持续保留；`reconcile_sent_copies` 核对服务商重写 `Message-ID` 的已发送副本时会自动把旧键标签迁移到新键。迁移不改已有表与数据；旧版应用按前向迁移规则拒绝打开更高版本数据库。
+
+### 快速退订信头（`List-Unsubscribe`）
+
+`0064_list_unsubscribe.sql` 为 `messages` 表增加可空列 `list_unsubscribe TEXT`，保存经过有界校验规范化的 RFC 2369 `List-Unsubscribe` 退订目标（仅保留合法 `http(s)://` 与 `mailto:`）。新同步的邮件头、已下载正文与导入邮件直接写入该列；迁移前已缓存正文但该列为空的旧邮件会在 `get_email` 读取时按需从本机原始 MIME 头部前缀（最多 64 KiB）惰性提取并回填，失败时静默降级为无退订入口，不影响邮件阅读。旧版应用按前向迁移规则拒绝打开更高版本数据库。
+
 ## 4. 版本与执行规则
 
 ### 4.1 沿用 v1 记录格式

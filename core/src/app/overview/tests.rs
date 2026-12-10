@@ -163,6 +163,9 @@ impl Fixture {
                 is_flagged: mail.starred,
                 flags: vec![],
                 has_attachment: mail.attachment,
+                detected_category: crate::mail::MailCategory::Personal,
+                is_code_candidate: false,
+                list_unsubscribe: None,
             })
             .collect();
         self.service
@@ -655,6 +658,9 @@ impl Fixture {
                     is_flagged: false,
                     flags: vec![],
                     has_attachment: false,
+                    detected_category: crate::mail::MailCategory::Personal,
+                    is_code_candidate: false,
+                    list_unsubscribe: None,
                 }
             })
             .collect();
@@ -1159,7 +1165,7 @@ fn priority_unread_and_blocked_exclusion_in_overview() {
             vip,
             crate::mail::SenderRuleState {
                 is_priority: true,
-                is_blocked: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1167,8 +1173,8 @@ fn priority_unread_and_blocked_exclusion_in_overview() {
         .set_sender_rule(
             blocked,
             crate::mail::SenderRuleState {
-                is_priority: false,
                 is_blocked: true,
+                ..Default::default()
             },
         )
         .unwrap();

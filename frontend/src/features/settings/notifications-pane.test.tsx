@@ -68,12 +68,13 @@ describe('notification settings', () => {
     expect(within(dialog).getByRole('button', { name: '发送测试通知' })).toBeDisabled()
   })
 
-  it('toggles notify-only-for-priority-senders setting', async () => {
+  it('selects priority-only notification scope', async () => {
     const { client, dialog } = renderPane()
-    const prioritySwitch = await within(dialog).findByRole('switch', { name: '仅优先发件人发送通知' })
-    expect(prioritySwitch).not.toBeChecked()
-    await userEvent.click(prioritySwitch)
-    expect(lastNotifications(client)).toEqual({ ...DEFAULT_NOTIFICATIONS, priorityOnly: true })
+    const scopeTrigger = await within(dialog).findByRole('combobox', { name: '新邮件通知范围' })
+    expect(scopeTrigger).toHaveTextContent('全部新邮件')
+    await userEvent.click(scopeTrigger)
+    await userEvent.click(await screen.findByRole('option', { name: '仅优先发件人' }))
+    expect(lastNotifications(client)).toEqual({ ...DEFAULT_NOTIFICATIONS, scope: 'priorityOnly', priorityOnly: true })
   })
 
   it('plays a chosen MailX sound right away and offers to play it again', async () => {
@@ -181,7 +182,7 @@ describe('notification settings', () => {
       expect(within(dialog).queryByRole('button', { name: '试听' })).not.toBeInTheDocument()
       // The sound choice itself stays: it is what a desktop host would play later.
       expect(within(dialog).getByRole('combobox', { name: '提示音' })).toBeInTheDocument()
-      expect(within(dialog).getByRole('switch', { name: '仅优先发件人发送通知' })).toBeInTheDocument()
+      expect(within(dialog).getByRole('combobox', { name: '新邮件通知范围' })).toBeInTheDocument()
     } finally {
       hostSupports.mockImplementation(() => true)
     }
@@ -199,5 +200,45 @@ describe('notification settings', () => {
     await userEvent.click(preview)
     await waitFor(() => expect(preview).not.toBeChecked())
     expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('switches notification scope between all, mainList, and priorityOnly while keeping priorityOnly synced', async () => {
+    const { client, dialog } = renderPane(testClient([work, home]))
+    const scopeTrigger = await within(dialog).findByRole('combobox', { name: '新邮件通知范围' })
+    expect(scopeTrigger).toHaveTextContent('全部新邮件')
+
+    await userEvent.click(scopeTrigger)
+    await userEvent.click(await screen.findByRole('option', { name: '仅主列表新邮件' }))
+    await waitFor(() => expect(lastNotifications(client)).toEqual({ ...DEFAULT_NOTIFICATIONS, scope: 'mainList', priorityOnly: false }))
+
+    await userEvent.click(scopeTrigger)
+    await userEvent.click(await screen.findByRole('option', { name: '仅优先发件人' }))
+    await waitFor(() => expect(lastNotifications(client)).toEqual({ ...DEFAULT_NOTIFICATIONS, scope: 'priorityOnly', priorityOnly: true }))
+  })
+
+  it('shows muted sender count and jumps straight to the Contacts muted tab, including repeated jumps', async () => {
+    const client = testClient([work, home])
+    client.listFolders.mockResolvedValue([])
+    const first = render(<SettingsDialog client={client} target={{ section: 'notifications' }} onClose={() => undefined} />)
+    const firstDialog = screen.getByRole('dialog', { name: '设置' })
+    expect(await within(firstDialog).findByText('为特定发件人单独关闭新邮件通知。')).toBeInTheDocument()
+    first.unmount()
+
+    await client.updateSettings({
+      notifications: { ...DEFAULT_NOTIFICATIONS, mutedSenders: ['digest@example.com', 'alerts@example.com'] },
+    })
+    const { rerender } = render(<SettingsDialog client={client} target={{ section: 'notifications' }} onClose={() => undefined} />)
+    const dialog = screen.getByRole('dialog', { name: '设置' })
+    expect(await within(dialog).findByText('已静音 2 位发件人的新邮件通知。')).toBeInTheDocument()
+
+    await userEvent.click(within(dialog).getByRole('button', { name: '管理静音发件人' }))
+    expect(await within(dialog).findByRole('heading', { name: '联系人' })).toBeInTheDocument()
+    expect(await within(dialog).findByRole('tab', { name: /静音通知/ })).toHaveAttribute('aria-selected', 'true')
+
+    // Switch away to Priority while ContactsPane remains mounted, then re-target muted externally.
+    await userEvent.click(within(dialog).getByRole('tab', { name: /优先/ }))
+    expect(within(dialog).getByRole('tab', { name: /优先/ })).toHaveAttribute('aria-selected', 'true')
+    rerender(<SettingsDialog client={client} target={{ section: 'contacts', contactsTab: 'muted' }} onClose={() => undefined} />)
+    expect(await within(dialog).findByRole('tab', { name: /静音通知/ })).toHaveAttribute('aria-selected', 'true')
   })
 })
