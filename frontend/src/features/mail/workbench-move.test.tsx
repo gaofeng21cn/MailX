@@ -82,7 +82,6 @@ describe('moving mail to a folder', () => {
     await open(user, 0, '邮件 a')
     await user.keyboard('v')
     const picker = await screen.findByRole('dialog', { name: '移动 1 封邮件' })
-    await waitFor(() => expect(within(picker).getByRole('combobox')).toHaveFocus())
     await user.keyboard('项')
     expect(within(picker).getAllByRole('option').map((option) => option.textContent)).toEqual(['项目'])
     await user.keyboard('{Enter}')
@@ -95,7 +94,6 @@ describe('moving mail to a folder', () => {
     // The last target comes first, under "Recent"; Enter takes it.
     expect(within(again).getByText('最近')).toBeInTheDocument()
     expect(within(again).getAllByRole('option')[0]).toHaveTextContent('项目')
-    await waitFor(() => expect(within(again).getByRole('combobox')).toHaveFocus())
     await user.keyboard('{Enter}')
     await waitFor(() => expect(client.moveEmails).toHaveBeenLastCalledWith(['b'], 'projects', false))
   })

@@ -16,6 +16,7 @@ pub mod auth;
 pub mod bench_support;
 pub mod diagnostics;
 pub mod drafts;
+pub mod e2ee_sync;
 pub mod error;
 pub mod events;
 mod ews;
@@ -101,6 +102,16 @@ pub use drafts::templates::{
 };
 pub use drafts::types::*;
 pub use drafts::variables::TemplateVariable;
+pub use e2ee_sync::CloudSyncManager;
+pub use e2ee_sync::backup::MAX_BACKUP_FILE_BYTES;
+pub use e2ee_sync::model::{
+    E2eeBackendConfigInput, E2eeBackendKind, E2eeBackendSummary, E2eeBackupExportRequest,
+    E2eeBackupImportOutcome, E2eeBackupImportRequest, E2eeBackupPreviewRequest,
+    E2eeChangePassphraseRequest, E2eeConnectionTestInput, E2eeConnectionTestResult,
+    E2eeDocumentSource, E2eeMergePreview, E2eeMergeStrategy, E2eePickedBackup,
+    E2eeSetupOrUnlockOutcome, E2eeSetupOrUnlockRequest, E2eeSyncCategories, E2eeSyncChanged,
+    E2eeSyncConfigInput, E2eeSyncPhase, E2eeSyncStatus,
+};
 pub use error::{ApiFailure, ApiResult, ApiSuccess, AppError, ErrorCode};
 pub use events::{
     CoreEvent, EmailPreviewItem, EmailPreviews, EventSink, Events, MailChangeSource,
@@ -134,7 +145,7 @@ pub use settings::{
     NotificationSound, NowArrangement, NowSettings, PreviewLines, ReadingMode, RemoteImagePolicy,
     SecuritySettings, ServiceRoute, SettingsChanged, SettingsPatch, SettingsSnapshot,
     SettingsStore, StartupView, SwipeAction, SyncWindow, ThemeMode, ThreadOrder,
-    TranslationProviderId, TranslationSettings, WeekStartsOn, mail_body_css,
+    TranslationProviderId, TranslationSettings, UpdateSource, WeekStartsOn, mail_body_css,
 };
 pub use startup::StartupStatus;
 pub use sync::backfill::{AccountBackfillTask, BackfillControlAction, BackfillPhase};

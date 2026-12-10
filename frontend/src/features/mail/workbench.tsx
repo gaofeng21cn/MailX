@@ -45,6 +45,7 @@ import { MailSidebar } from './mail-sidebar'
 import { ReaderToggle } from './reader-toggle'
 import { RefreshAllButton } from './refresh-all-button'
 import { SyncTasksButton } from './sync-tasks-button'
+import { E2eeSyncTitleIcon } from '@/features/settings/e2ee-sync-title-icon'
 import { useBackfillTasks } from './use-backfill-tasks'
 import { folderLabel, mailboxTitle, STARRED_EXCLUDED_ROLES, totalSnoozedCount, type Mailbox } from './mailbox'
 import { acceptsSyncState, folderSyncStatus } from './folder-sync-state'
@@ -73,7 +74,8 @@ import { MoveToFolderDialog } from './move-to-folder-dialog'
 import { useSaveToLocal } from './use-save-to-local'
 import { SaveToLocalDialog } from './save-to-local-dialog'
 import type { MoveMenu } from './email-menu-actions'
-import { useContactAggregation } from './use-contact-aggregation'
+import { ContactAggregationDialog, RenameAggregationDialog } from './contact-aggregation-dialog'
+import { effectiveRuleName, useContactAggregation } from './use-contact-aggregation'
 import { useSenderRules } from './use-sender-rules'
 import { type AddressActions } from './address-popover'
 import { parseMailtoUrl, sanitizeDraftRecipient } from './mailto'
@@ -116,7 +118,7 @@ type OpenedState = OpenedEmail & { source: string | null; swipeAction?: SwipeRea
  * that was showing (which stays highlighted); `accountId` is that mailbox's
  * account when it was scoped to one, so the contact view stays inside it.
  */
-type ContactView = { address: string; name: string | null; accountId: string | null }
+type ContactView = { address: string; senderName: string | null; name: string | null; accountId: string | null }
 
 export function Workbench({ client }: { client: MailxClient }) {
   useTranslation()
@@ -190,6 +192,7 @@ export function Workbench({ client }: { client: MailxClient }) {
   const lostInSession = useRef(new Set<string>())
   const bodyDownloadQueue = useBodyDownloadQueue(client)
   const [contact, setContact] = useState<ContactView | null>(null)
+  const contactOpenSeq = useRef(0)
   const [categoryView, setCategoryView] = useState<'notifications' | 'newsletters' | null>(null)
   // Which way the list slides on a base <-> category <-> contact switch; null for any other change.
   const [slide, setSlide] = useState<'forward' | 'back' | null>(null)
@@ -515,6 +518,7 @@ export function Workbench({ client }: { client: MailxClient }) {
   const focusedInboxActive = inboxView && !showingCategoryList && focusedInboxSetting && !hasActiveSearch && !listPriorityFilter
   const listQuery = useMemo(() => contactView ? emailQuery({
     fromAddress: contactView.address,
+    ...(contactView.senderName ? { fromSenderName: contactView.senderName } : {}),
     accountIds: contactView.accountId ? [contactView.accountId] : null,
     archive: 'include',
     snooze: 'include',
@@ -1117,21 +1121,70 @@ export function Workbench({ client }: { client: MailxClient }) {
     setSlide('back')
   }, [])
   // Into the contact view: remember where the list was, then slide to the sender's mail.
-  const openContactView = useCallback((person: MailAddress) => {
-    const address = person.address.trim()
+  const openScopedContactView = useCallback((target: {
+    address: string
+    senderName?: string | null
+    name: string | null
+    accountId?: string | null
+  }) => {
+    const address = target.address.trim()
     if (!address) return
+    contactOpenSeq.current += 1
     if (!contact) savedScroll.current = liveScroll.current
     setContact({
       address,
-      name: person.name?.trim() || null,
-      accountId: selectedAccountId,
+      senderName: target.senderName?.trim() || null,
+      name: target.name?.trim() || null,
+      accountId: target.accountId !== undefined ? target.accountId : selectedAccountId,
     })
     setSlide('forward')
   }, [contact, selectedAccountId])
+  const openContactView = useCallback((person: MailAddress) => {
+    const address = person.address.trim()
+    if (!address) return
+    const matched = contactRules.findMatchingRule(person)
+    if (matched) {
+      openScopedContactView({
+        address: matched.address,
+        senderName: matched.senderName ?? null,
+        name: effectiveRuleName(matched),
+      })
+      return
+    }
+    const trimmedName = person.name?.trim() || null
+    if (!trimmedName) {
+      openScopedContactView({ address, senderName: null, name: null })
+      return
+    }
+    const seq = ++contactOpenSeq.current
+    void client.inspectContactAggregation(address, trimmedName)
+      .then((preview) => {
+        if (seq !== contactOpenSeq.current) return
+        openScopedContactView({
+          address: preview.address,
+          senderName: preview.isSharedAddress ? trimmedName : null,
+          name: trimmedName,
+        })
+      })
+      .catch(() => {
+        if (seq !== contactOpenSeq.current) return
+        openScopedContactView({ address, senderName: null, name: trimmedName })
+      })
+  }, [client, contactRules, openScopedContactView])
   const viewContact = useCallback((email: EmailSummary) => {
+    if (email.senderGroup) {
+      const group = email.senderGroup
+      openScopedContactView({
+        address: group.address,
+        senderName: group.senderName ?? null,
+        name: group.customName?.trim() || group.displayName?.trim() || email.from.name?.trim() || null,
+      })
+      return
+    }
     openContactView(email.from)
-  }, [openContactView])
+  }, [openContactView, openScopedContactView])
   const leaveContact = useCallback(() => {
+    contactOpenSeq.current += 1
     setRestoreScroll(savedScroll.current)
     setContact(null)
     setSlide('back')
@@ -1311,7 +1364,7 @@ export function Workbench({ client }: { client: MailxClient }) {
       openContactView(person)
       if (oneAtATime) closeReader()
     },
-    viewingContact: contactView?.address ?? null,
+    viewingContact: contactView ? { address: contactView.address, senderName: contactView.senderName } : null,
     onSearchAddress: (address) => {
       const trimmed = address.trim()
       if (!trimmed) return
@@ -1348,7 +1401,7 @@ export function Workbench({ client }: { client: MailxClient }) {
     contact,
     contactRules.isAddressAggregated,
     contactRules.setAddressAggregated,
-    contactView?.address,
+    contactView,
     effectiveCategoryOf,
     emailCategoryFallback,
     isBlocked,
@@ -1398,11 +1451,12 @@ export function Workbench({ client }: { client: MailxClient }) {
   }
   // A person on the Now page: all of their mail across accounts, from the unified inbox.
   const openContactFromNow = (person: { address: string; name: string | null }) => {
+    contactOpenSeq.current += 1
     showMailbox({ kind: 'unified', role: 'inbox' })
     setSearch(EMPTY_SEARCH)
     setFilter('all')
     savedScroll.current = 0
-    setContact({ address: person.address.trim(), name: person.name?.trim() || null, accountId: null })
+    setContact({ address: person.address.trim(), senderName: null, name: person.name?.trim() || null, accountId: null })
   }
   const openCategoryFromNow = (category: 'notifications' | 'newsletters') => {
     showMailbox({ kind: 'unified', role: 'inbox' })
@@ -1624,6 +1678,7 @@ export function Workbench({ client }: { client: MailxClient }) {
           setOnboarding({ mode: 'replay', initialAct: 'welcome' })
         }}
         onViewContact={(person) => {
+          contactOpenSeq.current += 1
           setSettings(null)
           setSearch(EMPTY_SEARCH)
           setFilter('all')
@@ -1631,6 +1686,7 @@ export function Workbench({ client }: { client: MailxClient }) {
           savedScroll.current = liveScroll.current
           setContact({
             address: person.address.trim(),
+            senderName: person.senderName?.trim() || null,
             name: person.name?.trim() || null,
             accountId: mailView ? selectedAccountId : null,
           })
@@ -1856,6 +1912,9 @@ export function Workbench({ client }: { client: MailxClient }) {
         <TitleBarActions side="center">
           <MailSearch value={mailView ? search : EMPTY_SEARCH} scope={searchScope} onOpen={() => setPaletteOpen(true)} onClear={() => setSearch(EMPTY_SEARCH)} />
         </TitleBarActions>
+        <FailureBoundary area="e2eeSync" onFailure={reportFailureTo(client)}>
+          <E2eeSyncTitleIcon client={client} />
+        </FailureBoundary>
         <SyncTasksButton client={client} accounts={accounts} tasks={backfillTasks} onTasksChange={setBackfillTasks} />
         <ReaderAddons slots={addons}>{({ translation }) => (
         <CommandPalette
@@ -1995,7 +2054,7 @@ export function Workbench({ client }: { client: MailxClient }) {
             // The whole pane content slides as one piece on a base <-> category <-> contact switch; the
             // key replays it per view. Never the virtual rows themselves.
             <div
-              key={contactView ? `contact:${contactView.address.toLowerCase()}` : activeCategoryView ? `category:${activeCategoryView}` : 'base'}
+              key={contactView ? `contact:${contactView.address.toLowerCase()}:${contactView.senderName?.toLowerCase() ?? ''}` : activeCategoryView ? `category:${activeCategoryView}` : 'base'}
               data-slot="list-pane"
               className={cn('h-full min-h-0', slide && !reducedMotion && listSlideClass(slide))}
             >
@@ -2009,6 +2068,7 @@ export function Workbench({ client }: { client: MailxClient }) {
               contact={contactView ? {
                 name: contactView.name,
                 address: contactView.address,
+                senderName: contactView.senderName,
                 backTitle: activeCategoryView ? categoryLabel(activeCategoryView) : baseTitle,
                 onBack: leaveContact,
               } : undefined}
@@ -2057,6 +2117,7 @@ export function Workbench({ client }: { client: MailxClient }) {
               onScrollOffset={contactView ? undefined : trackScroll}
               onViewContact={viewContact}
               onAggregate={contactRules.setAggregated}
+              onRenameAggregation={contactRules.openRenameForEmail}
               isAggregated={contactRules.isAggregated}
               onSetPriority={(email, priority) => { void senderRules.setPriority(email.from.address, priority) }}
               isPriority={(email) => senderRules.isPriority(email.from.address)}
@@ -2426,6 +2487,29 @@ export function Workbench({ client }: { client: MailxClient }) {
         onToggleTag={(tagId, attach) => toggleTagForIds(tagPickerIds ?? [], tagId, attach, (tagPickerIds?.length ?? 0) > 1)}
         onCreateAndApply={(name, color) => createAndApplyTagForIds(tagPickerIds ?? [], name, color, (tagPickerIds?.length ?? 0) > 1)}
       />
+      {contactRules.scopePrompt && (
+        <ContactAggregationDialog
+          key={`${contactRules.scopePrompt.address}\t${contactRules.scopePrompt.senderName ?? ''}`}
+          open
+          address={contactRules.scopePrompt.address}
+          senderName={contactRules.scopePrompt.senderName}
+          preview={contactRules.scopePrompt.preview}
+          onClose={contactRules.closeScopePrompt}
+          onConfirm={contactRules.confirmScopePrompt}
+        />
+      )}
+      {contactRules.renameTarget && (
+        <RenameAggregationDialog
+          key={`${contactRules.renameTarget.address}\t${contactRules.renameTarget.senderName ?? ''}`}
+          open
+          address={contactRules.renameTarget.address}
+          senderName={contactRules.renameTarget.senderName}
+          initialCustomName={contactRules.renameTarget.customName}
+          defaultName={contactRules.renameTarget.defaultName}
+          onClose={contactRules.closeRenameTarget}
+          onSubmit={contactRules.submitRename}
+        />
+      )}
       </AssistantChatProvider>
     </>
   )
