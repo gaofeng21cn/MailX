@@ -43,6 +43,18 @@
     return null;
   }
 
+  function detectSystemLang() {
+    try {
+      var list = navigator.languages && navigator.languages.length ? navigator.languages : (navigator.language ? [navigator.language] : []);
+      for (var i = 0; i < list.length; i++) {
+        var raw = String(list[i] || "").trim().replace(/_/g, "-").toLowerCase();
+        if (!raw) continue;
+        return raw === "zh" || raw.indexOf("zh-") === 0 ? "zh-CN" : "en";
+      }
+    } catch (_e) {}
+    return "zh-CN";
+  }
+
   function readLangCookie() {
     var raw = String(Reflect.get(document, "cookie") || "");
     var m = raw.match(/(?:^|;\s*)opl_lang=([^;]+)(?:;|$)/);
@@ -63,27 +75,38 @@
     var isDesktop = Boolean(window.__TAURI_INTERNALS__);
     if (!isDesktop) {
       document.title = "MailX · One Person Lab";
-      var lang = null;
+      var explicitLang = null;
       if (window.location && window.location.search && typeof URLSearchParams !== "undefined") {
-        lang = normalizeOplLang(new URLSearchParams(window.location.search).get("lang"));
-        if (lang) {
-          localStorage.setItem("opl-lang", lang);
-          writeLangCookie(lang);
+        explicitLang = normalizeOplLang(new URLSearchParams(window.location.search).get("lang"));
+        if (explicitLang) {
+          localStorage.setItem("opl-lang", explicitLang);
+          writeLangCookie(explicitLang);
         }
       }
-      if (!lang) {
-        lang = readLangCookie();
-        if (lang) localStorage.setItem("opl-lang", lang);
+      if (!explicitLang) {
+        explicitLang = readLangCookie();
+        if (explicitLang) localStorage.setItem("opl-lang", explicitLang);
       }
-      if (!lang) {
-        lang = normalizeOplLang(localStorage.getItem("opl-lang"));
-        if (lang) writeLangCookie(lang);
+      if (!explicitLang) {
+        explicitLang = normalizeOplLang(localStorage.getItem("opl-lang"));
+        if (explicitLang) writeLangCookie(explicitLang);
       }
-      if (!lang) {
-        lang = "zh-CN";
+      if (explicitLang) {
+        // Seed upstream mailx.language cache so MailX boots directly into the cross-subdomain opl_lang choice without forking src/i18n/locale.ts
+        localStorage.setItem("mailx.language", JSON.stringify({ language: explicitLang, effectiveLocale: explicitLang }));
+      } else {
+        try {
+          var cachedLang = JSON.parse(localStorage.getItem("mailx.language") || "null");
+          if (cachedLang && (cachedLang.language === "zh-CN" || cachedLang.language === "en")) {
+            explicitLang = cachedLang.language;
+            localStorage.setItem("opl-lang", explicitLang);
+            writeLangCookie(explicitLang);
+          }
+        } catch (_l) {}
       }
-      document.documentElement.lang = lang;
-      document.documentElement.dataset.lang = lang;
+      var bootLang = explicitLang || detectSystemLang();
+      document.documentElement.lang = bootLang;
+      document.documentElement.dataset.lang = bootLang;
     }
     var cookieVal = !isDesktop ? readThemeCookie() : null;
     var stored = null;

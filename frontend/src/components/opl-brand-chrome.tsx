@@ -8,11 +8,8 @@ import {
   type ReactNode,
 } from 'react'
 import { useTranslation } from 'react-i18next'
-import {
-  applyLanguage,
-  readExplicitOplWebLocale,
-  toggleStandaloneOplLanguage,
-} from '@/i18n/locale'
+import { i18n } from '@/i18n'
+import { applyLanguage, cachedLanguage, type SupportedLocale } from '@/i18n/locale'
 import {
   applyAppearance,
   cachedAppearance,
@@ -31,6 +28,108 @@ interface OplSuiteProduct {
   descEn: string
   subdomain: string
   glyph: ReactNode
+}
+
+const SUITE_SUBDOMAINS = new Set([
+  'www', 'cloud', 'workspace', 'gateway', 'link', 'remote', 'mailx', 'desk', 'netfleet', 'status',
+])
+const OPL_LANG_KEY = 'opl-lang'
+const OPL_LANG_COOKIE_KEY = 'opl_lang'
+
+function isTauriDesktop(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+function normalizeOplLocale(raw: string | null | undefined): SupportedLocale | null {
+  if (!raw) return null
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed === 'en' || trimmed.startsWith('en-')) return 'en'
+  if (trimmed === 'zh' || trimmed === 'zh-cn' || trimmed.startsWith('zh-')) return 'zh-CN'
+  return null
+}
+
+function resolveOplCookieDomain(): string {
+  if (typeof window === 'undefined' || isTauriDesktop()) return ''
+  const host = (window.location?.hostname || '').trim().toLowerCase()
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.github.io') ||
+    host.endsWith('.run.app') ||
+    host.endsWith('.workers.dev') ||
+    /^[0-9.]+$/.test(host) ||
+    host.includes(':')
+  ) {
+    return ''
+  }
+  const parts = host.split('.')
+  if (parts.length >= 3 && SUITE_SUBDOMAINS.has(parts[0]!)) {
+    return `.${parts.slice(1).join('.')}`
+  }
+  if (parts.length === 2) {
+    return `.${host}`
+  }
+  return ''
+}
+
+function readOplLangCookie(): SupportedLocale | null {
+  if (typeof document === 'undefined' || isTauriDesktop()) return null
+  const raw = String(Reflect.get(document, 'cookie') ?? '')
+  const match = raw.match(/(?:^|;\s*)opl_lang=([^;]+)(?:;|$)/)
+  return match ? normalizeOplLocale(decodeURIComponent(match[1]!)) : null
+}
+
+function writeOplLangCookie(locale: SupportedLocale | null) {
+  if (typeof document === 'undefined' || isTauriDesktop()) return
+  try {
+    const cookieDomain = resolveOplCookieDomain()
+    const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:'
+    const domainPart = cookieDomain ? `; Domain=${cookieDomain}` : ''
+    const securePart = cookieDomain || isHttps ? '; Secure' : ''
+    if (locale) {
+      Reflect.set(
+        document,
+        'cookie',
+        `${OPL_LANG_COOKIE_KEY}=${locale}${domainPart}; Path=/; Max-Age=31536000; SameSite=Lax${securePart}`,
+      )
+    } else {
+      Reflect.set(
+        document,
+        'cookie',
+        `${OPL_LANG_COOKIE_KEY}=${domainPart}; Path=/; Max-Age=0; SameSite=Lax${securePart}`,
+      )
+    }
+  } catch {
+    // Ignore restricted cookie contexts.
+  }
+}
+
+function readExplicitOplWebLocale(): SupportedLocale | null {
+  if (typeof window === 'undefined' || isTauriDesktop()) return null
+  try {
+    if (window.location?.search) {
+      const param = normalizeOplLocale(new URLSearchParams(window.location.search).get('lang'))
+      if (param) {
+        localStorage.setItem(OPL_LANG_KEY, param)
+        writeOplLangCookie(param)
+        return param
+      }
+    }
+    const cookieLang = readOplLangCookie()
+    if (cookieLang) {
+      localStorage.setItem(OPL_LANG_KEY, cookieLang)
+      return cookieLang
+    }
+    const stored = normalizeOplLocale(localStorage.getItem(OPL_LANG_KEY))
+    if (stored) {
+      writeOplLangCookie(stored)
+      return stored
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return null
 }
 
 const OPL_SUITE_PRODUCTS: ReadonlyArray<OplSuiteProduct> = [
@@ -130,9 +229,53 @@ function resolveOplRootDomain(): string {
 }
 
 function useIsEnglishUi(): boolean {
-  const { i18n } = useTranslation()
-  const lang = i18n.resolvedLanguage || i18n.language || 'zh-CN'
+  const { i18n: activeI18n } = useTranslation()
+  const lang = activeI18n.resolvedLanguage || activeI18n.language || 'zh-CN'
   return lang === 'en' || lang.startsWith('en-')
+}
+
+/**
+ * Self-contained `.medopl.com` `opl_lang` cookie <-> MailX `i18n` bridge.
+ * Lives strictly inside `opl-brand-chrome.tsx` so upstream `src/i18n/locale.ts`
+ * and `src/i18n/settings-sync.tsx` maintain 0-byte diff against `upstream/main`.
+ */
+function useOplLangCookieBridge() {
+  useEffect(() => {
+    if (isTauriDesktop()) return
+    const explicit = readExplicitOplWebLocale()
+    if (explicit && cachedLanguage().language === 'system' && i18n.language !== explicit) {
+      applyLanguage(explicit, explicit)
+    }
+
+    const onLanguageChanged = (lng: string) => {
+      const normalized = normalizeOplLocale(lng)
+      if (!normalized) return
+      const pref = cachedLanguage().language
+      if (pref === 'zh-CN' || pref === 'en') {
+        try { localStorage.setItem(OPL_LANG_KEY, normalized) } catch { /* ignore */ }
+        writeOplLangCookie(normalized)
+      } else if (pref === 'system' && !readOplLangCookie()) {
+        try { localStorage.removeItem(OPL_LANG_KEY) } catch { /* ignore */ }
+      }
+    }
+
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === OPL_LANG_KEY) {
+        const next = normalizeOplLocale(ev.newValue)
+        if (next) {
+          writeOplLangCookie(next)
+          applyLanguage(next, next)
+        }
+      }
+    }
+
+    i18n.on('languageChanged', onLanguageChanged)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      i18n.off('languageChanged', onLanguageChanged)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
 }
 
 export function OplLiquidGlassIcon({
@@ -189,6 +332,7 @@ export function OplAppSwitcher({
 }: {
   current?: OplSuiteAppId
 }) {
+  useOplLangCookieBridge()
   const [open, setOpen] = useState(false)
   const isEn = useIsEnglishUi()
   const panelId = useId()
@@ -344,19 +488,15 @@ export function OplAppSwitcher({
 
 export function OplStandaloneLanguageToggle() {
   const isEn = useIsEnglishUi()
-
-  useEffect(() => {
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key === 'opl-lang') {
-        const next = readExplicitOplWebLocale()
-        if (next) applyLanguage(next, next)
-      }
-    }
-    window.addEventListener('storage', onStorage)
-    return () => window.removeEventListener('storage', onStorage)
-  }, [])
-
   const label = isEn ? '切换为简体中文' : 'Switch to English'
+
+  const handleToggle = () => {
+    const next: SupportedLocale = isEn ? 'zh-CN' : 'en'
+    try { localStorage.setItem(OPL_LANG_KEY, next) } catch { /* ignore */ }
+    writeOplLangCookie(next)
+    applyLanguage(next, next)
+  }
+
   return (
     <button
       type="button"
@@ -364,7 +504,7 @@ export function OplStandaloneLanguageToggle() {
       className="opl-lang-btn"
       aria-label={label}
       title={label}
-      onClick={() => toggleStandaloneOplLanguage()}
+      onClick={handleToggle}
     >
       {isEn ? '中文' : 'EN'}
     </button>

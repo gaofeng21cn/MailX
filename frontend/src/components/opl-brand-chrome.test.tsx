@@ -28,7 +28,7 @@ describe('OplWebPublicHeader & bilingual OPL chrome', () => {
     await userEvent.click(switcherBtn)
 
     const dialog = await screen.findByRole('dialog', { name: 'One Person Lab Suite' })
-    expect(dialog.textContent).toContain('Intelligent Mail')
+    expect(dialog.textContent).toContain('AI Mail Client')
     expect(dialog.textContent).toContain('← OPL Portal')
     expect(dialog.textContent).toContain('System Status')
     expect(/[\u4e00-\u9fff]/.test(dialog.textContent || '')).toBe(false)
