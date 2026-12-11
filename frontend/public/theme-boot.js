@@ -35,10 +35,55 @@
     } catch (_e) {}
   }
 
+  function normalizeOplLang(raw) {
+    if (!raw) return null;
+    var v = String(raw).trim().toLowerCase();
+    if (v === "en" || v.indexOf("en-") === 0) return "en";
+    if (v === "zh" || v === "zh-cn" || v.indexOf("zh-") === 0) return "zh-CN";
+    return null;
+  }
+
+  function readLangCookie() {
+    var raw = String(Reflect.get(document, "cookie") || "");
+    var m = raw.match(/(?:^|;\s*)opl_lang=([^;]+)(?:;|$)/);
+    return m ? normalizeOplLang(decodeURIComponent(m[1])) : null;
+  }
+
+  function writeLangCookie(val) {
+    try {
+      var dom = resolveCookieDomain();
+      var isHttps = window.location && window.location.protocol === "https:";
+      var domPart = dom ? "; Domain=" + dom : "";
+      var secPart = (dom || isHttps) ? "; Secure" : "";
+      Reflect.set(document, "cookie", "opl_lang=" + val + domPart + "; Path=/; Max-Age=31536000; SameSite=Lax" + secPart);
+    } catch (_e) {}
+  }
+
   try {
     var isDesktop = Boolean(window.__TAURI_INTERNALS__);
     if (!isDesktop) {
       document.title = "MailX · One Person Lab";
+      var lang = null;
+      if (window.location && window.location.search && typeof URLSearchParams !== "undefined") {
+        lang = normalizeOplLang(new URLSearchParams(window.location.search).get("lang"));
+        if (lang) {
+          localStorage.setItem("opl-lang", lang);
+          writeLangCookie(lang);
+        }
+      }
+      if (!lang) {
+        lang = readLangCookie();
+        if (lang) localStorage.setItem("opl-lang", lang);
+      }
+      if (!lang) {
+        lang = normalizeOplLang(localStorage.getItem("opl-lang"));
+        if (lang) writeLangCookie(lang);
+      }
+      if (!lang) {
+        lang = "zh-CN";
+      }
+      document.documentElement.lang = lang;
+      document.documentElement.dataset.lang = lang;
     }
     var cookieVal = !isDesktop ? readThemeCookie() : null;
     var stored = null;

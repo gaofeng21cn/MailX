@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { MailxClient } from '@/lib/mailx-client'
 import { acceptSettingsSnapshot, settingsSession } from '@/lib/settings-cache'
-import { applyLanguage } from './locale'
+import { applyLanguage, readExplicitOplWebLocale } from './locale'
 import { ensureSettingsWatch, retainSettingsWatch } from './settings-watch'
 import { useSettings } from '@/features/settings/settings-queries'
 
@@ -25,7 +25,14 @@ export function SettingsSync({ client }: { client: MailxClient }) {
     }
   }, [client, queryClient])
   useEffect(() => {
-    if (data) applyLanguage(data.effectiveLocale, data.settings.general.language)
+    if (!data) return
+    const pref = data.settings.general.language
+    const explicitWeb = pref === 'system' ? readExplicitOplWebLocale() : null
+    if (explicitWeb) {
+      applyLanguage(explicitWeb)
+    } else {
+      applyLanguage(data.effectiveLocale, pref)
+    }
   }, [data])
   return null
 }

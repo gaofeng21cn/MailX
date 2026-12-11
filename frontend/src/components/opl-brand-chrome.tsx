@@ -7,6 +7,12 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react'
+import { useTranslation } from 'react-i18next'
+import {
+  applyLanguage,
+  readExplicitOplWebLocale,
+  toggleStandaloneOplLanguage,
+} from '@/i18n/locale'
 import {
   applyAppearance,
   cachedAppearance,
@@ -22,6 +28,7 @@ interface OplSuiteProduct {
   id: OplSuiteAppId
   name: string
   desc: string
+  descEn: string
   subdomain: string
   glyph: ReactNode
 }
@@ -31,6 +38,7 @@ const OPL_SUITE_PRODUCTS: ReadonlyArray<OplSuiteProduct> = [
     id: 'cloud',
     name: 'Cloud',
     desc: '云端空间',
+    descEn: 'Cloud Workspace',
     subdomain: 'cloud',
     glyph: (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -42,6 +50,7 @@ const OPL_SUITE_PRODUCTS: ReadonlyArray<OplSuiteProduct> = [
     id: 'gateway',
     name: 'Gateway',
     desc: '模型网关',
+    descEn: 'Model Gateway',
     subdomain: 'gateway',
     glyph: (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -55,6 +64,7 @@ const OPL_SUITE_PRODUCTS: ReadonlyArray<OplSuiteProduct> = [
     id: 'link',
     name: 'Link',
     desc: '跨设备工作台',
+    descEn: 'Cross-Device Workbench',
     subdomain: 'link',
     glyph: (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -69,6 +79,7 @@ const OPL_SUITE_PRODUCTS: ReadonlyArray<OplSuiteProduct> = [
     id: 'mailx',
     name: 'MailX',
     desc: '智能邮箱',
+    descEn: 'AI Mail Client',
     subdomain: 'mailx',
     glyph: (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -81,6 +92,7 @@ const OPL_SUITE_PRODUCTS: ReadonlyArray<OplSuiteProduct> = [
     id: 'desk',
     name: 'Desk',
     desc: '远程桌面',
+    descEn: 'Remote Desktop',
     subdomain: 'desk',
     glyph: (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -94,6 +106,7 @@ const OPL_SUITE_PRODUCTS: ReadonlyArray<OplSuiteProduct> = [
     id: 'netfleet',
     name: 'NetFleet',
     desc: '智能网络',
+    descEn: 'Smart Network',
     subdomain: 'netfleet',
     glyph: (
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -114,6 +127,12 @@ function resolveOplRootDomain(): string {
   }
   const parts = hostname.split('.')
   return parts.length >= 2 ? parts.slice(-2).join('.') : fallback
+}
+
+function useIsEnglishUi(): boolean {
+  const { i18n } = useTranslation()
+  const lang = i18n.resolvedLanguage || i18n.language || 'zh-CN'
+  return lang === 'en' || lang.startsWith('en-')
 }
 
 export function OplLiquidGlassIcon({
@@ -171,6 +190,7 @@ export function OplAppSwitcher({
   current?: OplSuiteAppId
 }) {
   const [open, setOpen] = useState(false)
+  const isEn = useIsEnglishUi()
   const panelId = useId()
   const containerRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
@@ -245,6 +265,9 @@ export function OplAppSwitcher({
     }
   }
 
+  const switcherLabel = isEn ? 'Switch One Person Lab products' : '切换 One Person Lab 产品'
+  const matrixLabel = isEn ? 'One Person Lab Suite' : 'One Person Lab 产品矩阵'
+
   return (
     <div className="opl-switcher" ref={containerRef} data-window-no-drag>
       <button
@@ -254,8 +277,8 @@ export function OplAppSwitcher({
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         aria-haspopup="dialog"
-        aria-label="切换 One Person Lab 产品"
-        title="切换 One Person Lab 产品"
+        aria-label={switcherLabel}
+        title={switcherLabel}
         onClick={() => (open ? closePanel(false) : openPanel(false))}
         onKeyDown={onButtonKeyDown}
       >
@@ -276,11 +299,11 @@ export function OplAppSwitcher({
           id={panelId}
           ref={panelRef}
           role="dialog"
-          aria-label="One Person Lab 产品矩阵"
+          aria-label={matrixLabel}
           className="opl-switcher__panel"
           onKeyDown={onPanelKeyDown}
         >
-          <div className="opl-switcher__caption">One Person Lab 产品矩阵</div>
+          <div className="opl-switcher__caption">{matrixLabel}</div>
           <div className="opl-switcher__grid">
             {OPL_SUITE_PRODUCTS.map((item) => {
               const isCurrent = item.id === current
@@ -298,7 +321,7 @@ export function OplAppSwitcher({
                   </span>
                   <span className="opl-switcher__copy">
                     <span className="opl-switcher__name">{item.name}</span>
-                    <span className="opl-switcher__desc">{item.desc}</span>
+                    <span className="opl-switcher__desc">{isEn ? item.descEn : item.desc}</span>
                   </span>
                 </a>
               )
@@ -306,11 +329,11 @@ export function OplAppSwitcher({
           </div>
           <div className="opl-switcher__foot">
             <a className="opl-switcher__foot-link" href={`https://${rootDomain}`} onClick={() => setOpen(false)}>
-              ← 总站首页
+              {isEn ? '← OPL Portal' : '← 总站首页'}
             </a>
             <a className="opl-switcher__foot-link" href={`https://status.${rootDomain}`} onClick={() => setOpen(false)}>
               <span aria-hidden="true" className="opl-switcher__status-dot" />
-              <span>服务状态</span>
+              <span>{isEn ? 'System Status' : '服务状态'}</span>
             </a>
           </div>
         </div>
@@ -319,8 +342,38 @@ export function OplAppSwitcher({
   )
 }
 
+export function OplStandaloneLanguageToggle() {
+  const isEn = useIsEnglishUi()
+
+  useEffect(() => {
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === 'opl-lang') {
+        const next = readExplicitOplWebLocale()
+        if (next) applyLanguage(next, next)
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
+
+  const label = isEn ? '切换为简体中文' : 'Switch to English'
+  return (
+    <button
+      type="button"
+      id="lang-toggle"
+      className="opl-lang-btn"
+      aria-label={label}
+      title={label}
+      onClick={() => toggleStandaloneOplLanguage()}
+    >
+      {isEn ? '中文' : 'EN'}
+    </button>
+  )
+}
+
 export function OplStandaloneThemeToggle() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => readEffectiveOplTheme())
+  const isEn = useIsEnglishUi()
 
   useEffect(() => {
     const sync = () => setTheme(readEffectiveOplTheme())
@@ -338,7 +391,14 @@ export function OplStandaloneThemeToggle() {
     }
   }, [])
 
-  const label = theme === 'dark' ? '当前深色外观，点击切换为浅色' : '当前浅色外观，点击切换为深色'
+  const label =
+    theme === 'dark'
+      ? isEn
+        ? 'Dark appearance active, click to switch to light'
+        : '当前深色外观，点击切换为浅色'
+      : isEn
+        ? 'Light appearance active, click to switch to dark'
+        : '当前浅色外观，点击切换为深色'
   return (
     <button
       type="button"
@@ -362,14 +422,19 @@ export function OplStandaloneThemeToggle() {
 }
 
 export function OplWebPublicHeader() {
+  const isEn = useIsEnglishUi()
   return (
     <header className="opl-public-header">
-      <nav aria-label="One Person Lab 导航" className="opl-public-header-inner">
+      <nav
+        aria-label={isEn ? 'One Person Lab Global Navigation' : 'One Person Lab 导航'}
+        className="opl-public-header-inner"
+      >
         <div className="opl-brand-anchor">
           <OplAppSwitcher current="mailx" />
           <OplBrandLockup product="MailX" />
         </div>
         <div className="flex items-center gap-2">
+          <OplStandaloneLanguageToggle />
           <OplStandaloneThemeToggle />
         </div>
       </nav>
