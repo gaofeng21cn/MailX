@@ -470,8 +470,15 @@ pub(super) async fn sync_folder(
     // nothing, so all their mail counts as already there.
     let arrived_after = (!cursor.created && (cursor.backfill_done || cursor.highest_uid > 0))
         .then_some(cursor.highest_uid);
+    let arrival_since = (now - Duration::hours(NEW_MAIL_MAX_AGE_HOURS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut highest_uid = cursor.highest_uid;
-    for batch in plan.fetch.chunks(HEADER_BATCH_SIZE) {
+    // Persist header batches in ascending UID order so `highest_uid` only ever
+    // advances across contiguously stored UID prefixes. If a mid-round batch
+    // fails, higher unfetched UIDs remain above `highest_uid` for the next round's
+    // arrival detection rather than being permanently masked.
+    let fetch_in_commit_order = ordered_fetch_uids_for_commit(&plan.fetch);
+    for batch in fetch_in_commit_order.chunks(HEADER_BATCH_SIZE) {
         let headers = session.fetch_headers(batch).await?;
         let fetched: HashSet<u32> = headers.iter().map(|header| header.uid).collect();
         let missing: Vec<u32> = batch
@@ -479,11 +486,30 @@ pub(super) async fn sync_folder(
             .copied()
             .filter(|uid| !fetched.contains(uid))
             .collect();
+        // Confirm any omitted UIDs are genuinely expunged BEFORE advancing
+        // `highest_uid` past them.
+        if !missing.is_empty()
+            && !session
+                .search_uids(&missing, mailbox.uid_validity)
+                .await?
+                .is_empty()
+        {
+            return Err(ImapError::Mailbox("header fetch omitted existing messages".into()).into());
+        }
         let records: Vec<_> = headers
             .iter()
             .map(|header| parse_header(header, now, compatibility))
             .collect();
-        highest_uid = highest_uid.max(records.iter().map(|record| record.uid).max().unwrap_or(0));
+        let committed_new_uids: Vec<u32> = arrived_after
+            .map(|after| {
+                records
+                    .iter()
+                    .map(|record| record.uid)
+                    .filter(|uid| *uid > after)
+                    .collect()
+            })
+            .unwrap_or_default();
+        highest_uid = next_contiguous_highest_uid(highest_uid, records.iter().map(|r| r.uid));
         let guard = target.clone();
         written(
             with_store(shared, token, move |service| {
@@ -492,16 +518,15 @@ pub(super) async fn sync_folder(
             .await?,
             changed,
         )?;
-        // A concurrent expunge or stale search result can leave a UID in the
-        // plan that the selected folder can no longer fetch. Recheck only the
-        // missing UIDs so they do not hold up the remaining batches.
-        if !missing.is_empty()
-            && !session
-                .search_uids(&missing, mailbox.uid_validity)
-                .await?
-                .is_empty()
-        {
-            return Err(ImapError::Mailbox("header fetch omitted existing messages".into()).into());
+        if !committed_new_uids.is_empty() {
+            let guard = target.clone();
+            let since = arrival_since.clone();
+            round.arrivals.extend(
+                with_store(shared, token, move |service| {
+                    service.new_arrivals(&guard, &committed_new_uids, &since)
+                })
+                .await?,
+            );
         }
     }
 
@@ -533,26 +558,6 @@ pub(super) async fn sync_folder(
             .await?,
             changed,
         )?;
-    }
-
-    if let Some(after) = arrived_after {
-        let uids: Vec<u32> = plan
-            .fetch
-            .iter()
-            .copied()
-            .filter(|uid| *uid > after)
-            .collect();
-        if !uids.is_empty() {
-            let guard = target.clone();
-            let since = (now - Duration::hours(NEW_MAIL_MAX_AGE_HOURS))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            round.arrivals.extend(
-                with_store(shared, token, move |service| {
-                    service.new_arrivals(&guard, &uids, &since)
-                })
-                .await?,
-            );
-        }
     }
     // Best effort: a server that answers a flags fetch with no data at all (2925)
     // must not fail the folder every round and keep the account reconnecting.
@@ -982,4 +987,38 @@ mod tests {
         assert!(non_unread.refresh_flags.is_empty());
         assert_eq!(non_unread.deleted, [9_500]);
     }
+
+    #[test]
+    fn commit_order_advances_highest_uid_monotonically_without_leaping_past_unfetched_batches() {
+        let mut cur = cursor();
+        cur.highest_uid = 100;
+        let remote: Vec<u32> = (101..=550).collect();
+        let plan = plan_messages(&cur, &[], &remote, &[], None, true, true);
+        assert_eq!(plan.fetch.first(), Some(&550));
+        assert_eq!(plan.fetch.last(), Some(&101));
+
+        let ordered = ordered_fetch_uids_for_commit(&plan.fetch);
+        assert_eq!(ordered.first(), Some(&101));
+        assert_eq!(ordered.last(), Some(&550));
+
+        let chunks: Vec<&[u32]> = ordered.chunks(HEADER_BATCH_SIZE).collect();
+        assert_eq!(chunks.len(), 3);
+        let after_first = next_contiguous_highest_uid(cur.highest_uid, chunks[0].iter().copied());
+        assert_eq!(after_first, 300);
+        // If batch 2 fails mid-round, UIDs 301..=550 remain strictly above the
+        // persisted high-water mark (300) and are never silently treated as old.
+        assert!(chunks[1].iter().all(|uid| *uid > after_first));
+        assert!(chunks[2].iter().all(|uid| *uid > after_first));
+    }
+}
+
+fn ordered_fetch_uids_for_commit(plan_fetch_desc: &[u32]) -> Vec<u32> {
+    let mut asc = plan_fetch_desc.to_vec();
+    asc.sort_unstable();
+    asc.dedup();
+    asc
+}
+
+fn next_contiguous_highest_uid(current: u32, committed_batch_uids: impl IntoIterator<Item = u32>) -> u32 {
+    committed_batch_uids.into_iter().fold(current, u32::max)
 }

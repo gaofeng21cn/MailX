@@ -823,17 +823,8 @@ impl AuthStore {
         let Some((nonce, code_verifier, return_to, expected_browser_hash)) = row else {
             return Ok(None);
         };
-        let updated = tx
-            .execute(
-                "UPDATE oidc_tx_states SET consumed_at = ?1 WHERE state_hash = ?2 AND consumed_at IS NULL",
-                params![now, state_hash],
-            )
-            .map_err(|e| AuthError::Internal(e.to_string()))?;
-        if updated != 1 {
-            return Ok(None);
-        }
-        tx.commit()
-            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        // Verify browser cookie binding BEFORE marking consumed_at so cross-browser
+        // probes or link-preview bots without the cookie cannot burn pending login state.
         if let Some(expected_hash) = expected_browser_hash {
             let supplied = supplied_browser_token.map(str::trim).unwrap_or("");
             if supplied.is_empty()
@@ -846,6 +837,17 @@ impl AuthStore {
                 return Ok(None);
             }
         }
+        let updated = tx
+            .execute(
+                "UPDATE oidc_tx_states SET consumed_at = ?1 WHERE state_hash = ?2 AND consumed_at IS NULL",
+                params![now, state_hash],
+            )
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        if updated != 1 {
+            return Ok(None);
+        }
+        tx.commit()
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
         Ok(Some(OidcTxState {
             nonce,
             code_verifier,
@@ -2180,16 +2182,28 @@ mod tests {
             AuthError::InvalidTotp
         );
 
-        // OIDC state bound to browser cookie rejects missing/wrong cookie and burns state.
+        // OIDC state bound to browser cookie rejects missing/wrong cookie WITHOUT burning
+        // the pending state (anti-DoS), then allows the legitimate browser once and blocks replay.
         store
             .save_oidc_tx_bound("st-1", "n-1", "v-1", "/", Some("browser-tok-a"))
             .unwrap();
+        assert!(
+            store
+                .consume_oidc_tx_bound("st-1", None)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             store
                 .consume_oidc_tx_bound("st-1", Some("wrong-tok"))
                 .unwrap()
                 .is_none()
         );
+        let consumed = store
+            .consume_oidc_tx_bound("st-1", Some("browser-tok-a"))
+            .unwrap()
+            .expect("legitimate browser cookie must still consume pending OIDC state");
+        assert_eq!(consumed.nonce, "n-1");
         assert!(
             store
                 .consume_oidc_tx_bound("st-1", Some("browser-tok-a"))
