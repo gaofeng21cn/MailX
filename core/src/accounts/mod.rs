@@ -18,6 +18,8 @@ pub(crate) mod oauth_sessions;
 mod openpgp;
 mod openpgp_send;
 pub(crate) mod outbox;
+mod read_pool;
+pub(crate) use read_pool::{DEFAULT_READ_POOL_SIZE, ReadServiceGuard, ReadServicePool};
 pub(crate) mod received_as;
 mod removal;
 pub(crate) mod sent_copies;
@@ -104,6 +106,20 @@ impl AccountService {
         // worker can look at the account.
         service.storage.ensure_pop3_containers()?;
         Ok(service)
+    }
+
+    pub(crate) fn open_read_only_sibling(path: &Path, primary: &Self) -> Result<Self, AppError> {
+        Ok(Self {
+            storage: primary.storage.open_read_only_sibling(path)?,
+            diagnostics: primary.diagnostics.clone(),
+            secrets: primary.secrets.clone(),
+            oauth_managers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            oauth_registrations: std::collections::HashMap::new(),
+            retired_oauth_managers: std::sync::Mutex::new(Vec::new()),
+            oauth_shutdown: false,
+            #[cfg(test)]
+            trusted_oauth_test_providers: std::collections::HashMap::new(),
+        })
     }
 
     /// Ensures the on-demand local container exists and returns its account id.
