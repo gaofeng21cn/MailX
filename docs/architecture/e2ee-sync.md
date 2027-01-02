@@ -83,7 +83,7 @@ Layer 1 所有核心表均已使用稳定 `TEXT` UUID 或自然键（`address` /
 
 ## 3. 密码学与信封规范
 
-MailX workspace（[server/Cargo.toml](file:///C:/Users/Guqier/orca/workspaces/MailX/doliolid/server/Cargo.toml)）已包含 `argon2`、`chacha20poly1305`、`hkdf`、`sha2`、`getrandom`、`zeroize`、`subtle`，均无额外 C/CMake 工具链依赖，可提升至根 `Cargo.toml` workspace 依赖供 `core` 复用。
+MailX workspace（[server/Cargo.toml](../../server/Cargo.toml)）已包含 `argon2`、`chacha20poly1305`、`hkdf`、`sha2`、`getrandom`、`zeroize`、`subtle`，均无额外 C/CMake 工具链依赖，可提升至根 `Cargo.toml` workspace 依赖供 `core` 复用。
 
 ### 3.1 双密钥域与两级密钥层次
 
@@ -312,7 +312,7 @@ pub trait SyncTransport: Send + Sync {
 ## 6. 网络路由、危险选项与安全边界
 
 1. **独立同步路由（`ServiceRoute`）**：
-   - 复用 [settings.rs](file:///C:/Users/Guqier/orca/workspaces/MailX/doliolid/core/src/settings.rs#L825-L925) 中 AI 与翻译已使用的 `ServiceRoute`（`Direct` 或 `Custom { proxy_kind, host, port, username }`，代理密码存 `SecretStore` 键 `mailx/e2ee-sync/proxy-password`）。
+   - 复用 [settings.rs](../../core/src/settings.rs#L1433-L1446) 中 AI 与翻译已使用的 `ServiceRoute`（`Direct` 或 `Custom { proxy_kind, host, port, username }`，代理密码存 `SecretStore` 键 `mailx/e2ee-sync/proxy-password`）。
    - 所有云同步 HTTP/HTTPS 流量必须经 `core/src/net/` 建立连接；**代理失败绝不静默回退直连**，不借用任何邮箱账号代理。
    - 同步路由配置本身属于本机专属，不参与跨设备同步。
 2. **自建后端的危险选项**：
